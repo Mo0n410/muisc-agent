@@ -112,3 +112,33 @@ def test_volume_control(client: TestClient) -> None:
     )
     assert response.status_code == 200
     assert "50" in response.json()["reply"]
+
+
+def test_forget_preference_via_api(client: TestClient) -> None:
+    """End-to-end: POST /v1/chat with '忘记我喜欢周杰伦' should classify
+    as forget_preference and remove the previously stored preference.
+    """
+    remember = client.post(
+        "/v1/chat",
+        json={"user_id": "u1", "session_id": "s1", "text": "我喜欢周杰伦"},
+    )
+    assert remember.status_code == 200
+    assert remember.json()["intent"]["type"] == "remember_preference"
+
+    response = client.post(
+        "/v1/chat",
+        json={"user_id": "u1", "session_id": "s1", "text": "忘记我喜欢周杰伦"},
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["intent"]["type"] == "forget_preference"
+    assert body["intent"]["preference_value"] == "周杰伦"
+    assert "已经忘记" in body["reply"]
+
+    # Second forget: nothing was stored, so the reply should say so.
+    again = client.post(
+        "/v1/chat",
+        json={"user_id": "u1", "session_id": "s1", "text": "忘记周杰伦"},
+    )
+    assert again.status_code == 200
+    assert "没有记住" in again.json()["reply"]

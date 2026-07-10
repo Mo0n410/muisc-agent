@@ -84,6 +84,9 @@ class Orchestrator:
         elif intent.type == IntentType.REMEMBER_PREFERENCE:
             reply, tracks = self._handle_remember_preference(user_id, intent)
             playback = await self._music.snapshot_dto(session_id)
+        elif intent.type == IntentType.FORGET_PREFERENCE:
+            reply, tracks = self._handle_forget_preference(user_id, intent)
+            playback = await self._music.snapshot_dto(session_id)
         elif intent.type == IntentType.CHAT:
             reply, tracks, playback = await self._handle_chat(
                 user_id, session_id, clean_text, history
@@ -184,6 +187,25 @@ class Orchestrator:
             f"记住了，你{sentiment}{intent.preference_value}。",
             [],
         )
+
+    def _handle_forget_preference(
+        self, user_id: str, intent: Intent
+    ) -> tuple[str, list]:
+        if not intent.preference_value:
+            return "请告诉我你想忘记哪项偏好。", []
+        try:
+            deleted = self._preferences.delete_by_value(
+                user_id=user_id,
+                value=intent.preference_value,
+            )
+        except ValueError:
+            # Repository refused an empty value (defensive — should not
+            # reach here because the router already strips empties).
+            return "请告诉我你想忘记哪项偏好。", []
+        value = intent.preference_value
+        if deleted > 0:
+            return f"好的，已经忘记你关于{value}的偏好。", []
+        return f"我没有记住你关于{value}的偏好。", []
 
     async def _handle_chat(
         self,

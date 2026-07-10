@@ -57,6 +57,13 @@ _QUESTION_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
 # as prefix anchors for the "记住我喜欢 X" / "请记住我不喜欢 X" family.
 _REMEMBER_VERBS = ("记住", "请记住", "帮我记住", "麻烦记住", "记一下")
 
+# Explicit commands to forget a single stored preference. Only the verbs
+# listed here can be the prefix of a FORGET_PREFERENCE intent — substring
+# matching is intentionally avoided so that a sentence like "你忘记我
+# 喜欢谁了吗" never matches. We support the common short forms the user
+# is most likely to type.
+_FORGET_VERBS = ("忘记", "忘掉", "请忘记", "请忘掉", "别再记得", "别记了")
+
 # Like / dislike statement patterns. We require "我喜欢" or "我不喜欢" to
 # appear either at the start of the sentence or directly after one of the
 # "记住"-style verbs; never anywhere in the middle of a question.
@@ -70,6 +77,35 @@ _DISLIKE_PATTERNS = (
 _LIKE_PATTERNS = (
     re.compile(r"^我喜欢\s*(?P<value>.+)$"),
     re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*我喜欢\s*(?P<value>.+)$"),
+)
+
+# Forget patterns. The whole sentence must begin with a forget verb. The
+# captured value is then stripped of the "我喜欢" / "我不喜欢" / "我爱听" /
+# "我不爱听" middle clauses, so that "忘记我喜欢周杰伦" / "忘掉我不喜欢
+# 摇滚" both end up with value="周杰伦" / "摇滚". The trailing punctuation
+# cleanup is handled by _strip_tail_punct.
+_FORGET_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(
+        rf"^(?:{'|'.join(_FORGET_VERBS)})[\s,，]*"
+        r"(?:(?:我)?(?:喜欢|不喜欢|爱听|不爱听))?\s*"
+        r"(?P<value>.+)$"
+    ),
+)
+
+# Bulk / dangerous "forget" phrases that Phase 1 explicitly does NOT
+# support. Any sentence whose normalised form is one of these (or
+# contains one as a literal sub-phrase surrounded by punctuation /
+# whitespace) must fall through to CHAT. We do not want a sentence like
+# "忘记我的所有偏好" to be turned into a delete of a value called
+# "我的所有偏好".
+_BULK_FORGET_PHRASES: tuple[str, ...] = (
+    "我的所有偏好",
+    "所有偏好",
+    "全部偏好",
+    "我的记忆",
+    "所有记忆",
+    "全部记忆",
+    "什么都别记了",
 )
 
 # Punctuation-only / whitespace that we should treat as "no value".
@@ -161,6 +197,34 @@ def _extract_preference_value(
     return None
 
 
+def _extract_forget_value(text: str) -> str | None:
+    """Extract the value of an explicit ``forget X`` command.
+
+    Rejects:
+      * empty or punctuation-only captures;
+      * pure question forms (so "忘记我喜欢谁" never becomes a delete);
+      * bulk / dangerous instructions ("忘记我的所有偏好" etc.) which
+        Phase 1 does not support.
+
+    Substring containment of "忘记" is deliberately NOT used: only
+    sentences that start with one of ``_FORGET_VERBS`` qualify.
+    """
+    for pattern in _FORGET_PATTERNS:
+        match = pattern.match(text)
+        if match is None:
+            continue
+        value = match.group("value")
+        cleaned = _strip_tail_punct(value).strip()
+        if not cleaned or _PUNCT_ONLY.match(cleaned):
+            return None
+        if _is_question_value(cleaned):
+            return None
+        if any(phrase in cleaned for phrase in _BULK_FORGET_PHRASES):
+            return None
+        return cleaned
+    return None
+
+
 def _kind_from_text(value: str) -> str:
     """Heuristic: identify if the preference value is an artist, a genre, or general.
 
@@ -198,6 +262,24 @@ class IntentRouter:
 
     def route(self, text: str) -> Intent:
         normalized = text.strip()
+
+        # ---- Forget rule (must come before remember) ----------------
+        # A "forget" command is an explicit, imperative sentence starting
+        # with one of the registered forget verbs. Question sentences
+        # ("你忘记我喜欢谁了吗", "我还喜欢周杰伦吗") and dangerous bulk
+        # instructions ("忘记我的所有偏好", "清空我的记忆") must NOT match
+        # — the regex is anchored to the start of the sentence, the
+        # captured value is rejected if it's empty / pure-punctuation /
+        # a question form, and the bulk instructions simply do not fit
+        # the pattern so they fall through to CHAT.
+        if not _is_question(normalized):
+            forget_value = _extract_forget_value(normalized)
+            if forget_value is not None:
+                return Intent(
+                    type=IntentType.FORGET_PREFERENCE,
+                    preference_value=forget_value,
+                    raw_text=text,
+                )
 
         # ---- Preference rules -----------------------------------------
         # A preference statement must be an explicit assertion ("我喜欢 X")

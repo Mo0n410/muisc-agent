@@ -290,3 +290,153 @@ async def test_question_about_dislike_does_not_pollute_preferences(temp_db_path:
         ("u1",),
     )
     assert [r["value"] for r in rows_after] == ["摇滚"]
+
+
+# ---------------------------------------------------------------- FORGET_PREFERENCE
+
+
+@pytest.mark.asyncio
+async def test_forget_preference_removes_value_and_saves_messages(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, llm = _build_orchestrator(db)
+
+    # 1) explicit statement writes a real preference
+    first = await orch.handle("u1", "s1", "我喜欢周杰伦")
+    assert first.intent.type.value == "remember_preference"
+    rows = db.fetchall(
+        "SELECT value FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert [r["value"] for r in rows] == ["周杰伦"]
+
+    # 2) forget deletes the row and confirms in the reply
+    forget = await orch.handle("u1", "s1", "忘记我喜欢周杰伦")
+    assert forget.intent.type.value == "forget_preference"
+    assert forget.intent.preference_value == "周杰伦"
+    assert "已经忘记" in forget.reply
+    assert "周杰伦" in forget.reply
+    # The user row is gone.
+    rows_after = db.fetchall(
+        "SELECT value FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert rows_after == []
+
+    # 3) forgetting again says it was not stored
+    second = await orch.handle("u1", "s1", "忘记周杰伦")
+    assert second.intent.type.value == "forget_preference"
+    assert "没有记住" in second.reply
+
+    # 4) the conversation messages are preserved (only preferences are
+    # touched by FORGET_PREFERENCE).
+    messages = db.fetchall(
+        "SELECT role FROM messages WHERE session_id = ? ORDER BY id",
+        ("s1",),
+    )
+    roles = [m["role"] for m in messages]
+    assert roles.count("user") == 3
+    assert roles.count("assistant") == 3
+
+    # 5) the LLM was NOT consulted for any of the FORGET_PREFERENCE
+    # calls — only the first turn (the "记住" chat) hits the LLM, and
+    # even that path used a routing rule, not the LLM.
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_forget_preference_does_not_touch_other_users(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+
+    await orch.handle("u1", "s1", "我喜欢周杰伦")
+    await orch.handle("u2", "s2", "我喜欢周杰伦")
+    forget = await orch.handle("u1", "s1", "忘记我喜欢周杰伦")
+    assert forget.intent.type.value == "forget_preference"
+
+    rows = db.fetchall(
+        "SELECT user_id, value FROM preferences ORDER BY user_id"
+    )
+    by_user = {r["user_id"]: r["value"] for r in rows}
+    assert by_user == {"u2": "周杰伦"}
+
+
+@pytest.mark.asyncio
+async def test_forget_preference_empty_value_asks_for_value(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+    await orch.handle("u1", "s1", "我喜欢周杰伦")
+    # A future router bug could produce an empty value; the orchestrator
+    # must not crash and must not delete unrelated rows.
+    response = await orch.handle(
+        "u1", "s1", "忘记",  # not a real router case, but defensive
+    )
+    # We accept either CHAT (router dropped it) or FORGET with an empty
+    # value (orchestrator asks back). In both cases, the row stays.
+    rows = db.fetchall(
+        "SELECT value FROM preferences WHERE user_id = ?", ("u1",)
+    )
+    assert [r["value"] for r in rows] == ["周杰伦"]
+    if response.intent.type.value == "forget_preference":
+        assert response.intent.preference_value in (None, "")
+        assert "请告诉我" in response.reply
+
+
+@pytest.mark.asyncio
+async def test_forget_preference_does_not_delete_similar_values(temp_db_path: Path) -> None:
+    """Exact-match semantics: forgetting "周杰伦" must NOT touch
+    "周杰伦现场版" or "最喜欢周杰伦".
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+
+    await orch.handle("u1", "s1", "我喜欢周杰伦")
+    # Directly insert the similar rows so the test is independent of
+    # the router's genre classification heuristics.
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "artist", "周杰伦现场版", "like")
+    repo.upsert("u1", "artist", "最喜欢周杰伦", "like")
+
+    await orch.handle("u1", "s1", "忘记周杰伦")
+
+    remaining = sorted(
+        r["value"] for r in db.fetchall(
+            "SELECT value FROM preferences WHERE user_id = ?", ("u1",)
+        )
+    )
+    assert remaining == ["周杰伦现场版", "最喜欢周杰伦"]
+
+
+@pytest.mark.asyncio
+async def test_forget_preference_keeps_conversation_history_intact(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+
+    # Use a few chat turns to make sure the messages table is non-trivial.
+    await orch.handle("u1", "s1", "今天心情不太好")
+    await orch.handle("u1", "s1", "我喜欢周杰伦")
+    before = db.fetchall(
+        "SELECT content FROM messages WHERE session_id = ? ORDER BY id", ("s1",)
+    )
+    before_contents = [m["content"] for m in before]
+    assert "今天心情不太好" in before_contents
+    assert "我喜欢周杰伦" in before_contents
+
+    await orch.handle("u1", "s1", "忘记周杰伦")
+
+    after = db.fetchall(
+        "SELECT content FROM messages WHERE session_id = ? ORDER BY id", ("s1",)
+    )
+    after_contents = [m["content"] for m in after]
+    # The user message AND the assistant reply for the FORGET turn are
+    # both stored.
+    assert "忘记周杰伦" in after_contents
+    # All earlier messages remain.
+    for content in before_contents:
+        assert content in after_contents

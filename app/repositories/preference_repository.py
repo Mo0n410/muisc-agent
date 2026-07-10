@@ -56,3 +56,34 @@ class PreferenceRepository:
             {"kind": row["kind"], "value": row["value"], "sentiment": row["sentiment"]}
             for row in rows
         ]
+
+    def delete_by_value(self, user_id: str, value: str) -> int:
+        """Delete every stored preference with an exact ``value`` for this user.
+
+        Returns the number of rows actually removed. Refuses to run when
+        ``value`` is empty (after stripping surrounding whitespace): an
+        empty value has no business meaning and would be dangerous to
+        feed into the WHERE clause.
+
+        The SQL uses parameter binding (``?``) — no string interpolation —
+        and matches the column with ``=``, never ``LIKE``, so:
+          * "周杰伦" does NOT delete "周杰伦现场版"
+          * "周杰伦" does NOT delete "最喜欢周杰伦"
+          * other users with the same value are untouched.
+
+        We delete across all ``kind`` rows for the same ``(user_id, value)``
+        pair so that the "delete" semantics match the "upsert" semantics:
+        the unique key is really (user_id, kind, value) and a user can have
+        several kinds of the same value (e.g. once stored as "artist" and
+        later re-stored as "general"); both should be gone after "忘记 X".
+        """
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("preference value must not be empty")
+        with self._db.connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM preferences WHERE user_id = ? AND value = ?",
+                (user_id, cleaned),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)

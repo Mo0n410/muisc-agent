@@ -320,3 +320,70 @@ def test_volume_zero(router: IntentRouter) -> None:
     intent = router.route("音量0")
     assert intent.type == IntentType.SET_VOLUME
     assert intent.volume == 0
+
+
+# ------------------------------------------------------------- FORGET_PREFERENCE
+
+
+@pytest.mark.parametrize(
+    "text,expected_value",
+    [
+        ("忘记周杰伦", "周杰伦"),
+        ("忘掉周杰伦", "周杰伦"),
+        ("请忘记周杰伦。", "周杰伦"),
+        ("忘记我喜欢周杰伦", "周杰伦"),
+        ("忘掉我不喜欢摇滚", "摇滚"),
+        ("请忘记我喜欢丁世光", "丁世光"),
+        ("别再记得我喜欢陈奕迅", "陈奕迅"),
+    ],
+)
+def test_forget_preference_extracts_value(
+    router: IntentRouter, text: str, expected_value: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.FORGET_PREFERENCE, (text, intent)
+    assert intent.preference_value == expected_value, (text, intent)
+    assert intent.preference_sentiment is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "你忘记我喜欢谁了吗",
+        "你是不是忘了我喜欢周杰伦",
+        "还记得我喜欢谁吗",
+        "我忘记自己喜欢谁了",
+    ],
+)
+def test_forget_questions_do_not_match(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT, (text, intent)
+    assert intent.preference_value is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "忘记我的所有偏好",
+        "清空我的记忆",
+        "删除全部偏好",
+        "什么都别记了",
+        "忘记。",  # empty value after the verb
+    ],
+)
+def test_bulk_or_empty_forget_does_not_match(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    # Bulk / empty instructions are explicitly OUT OF SCOPE in Phase 1 —
+    # they fall through to CHAT instead of triggering a delete.
+    assert intent.type == IntentType.CHAT, (text, intent)
+    assert intent.preference_value is None
+
+
+def test_forget_takes_priority_over_remember(router: IntentRouter) -> None:
+    """A sentence like "忘记我喜欢周杰伦" must classify as FORGET, not
+    as REMEMBER_PREFERENCE: the user is asking the assistant to drop
+    a stored preference, not to write a new one.
+    """
+    intent = router.route("忘记我喜欢周杰伦")
+    assert intent.type == IntentType.FORGET_PREFERENCE
+    assert intent.preference_value == "周杰伦"

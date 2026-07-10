@@ -120,3 +120,90 @@ def test_preference_kind_validation(temp_db_path: Path) -> None:
     except ValueError:
         return
     raise AssertionError("expected ValueError for invalid kind")
+
+
+# ----------------------------------------------- delete_by_value (FORGET_PREFERENCE)
+
+
+def test_delete_by_value_returns_row_count(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "artist", "周杰伦", "like")
+    assert repo.delete_by_value("u1", "周杰伦") == 1
+    # Second call removes nothing.
+    assert repo.delete_by_value("u1", "周杰伦") == 0
+
+
+def test_delete_by_value_exact_match_only(temp_db_path: Path) -> None:
+    """LIKE-style partial matches must NOT happen: only the exact value
+    row is removed, and similar names (suffix / prefix / substring) stay.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "artist", "周杰伦", "like")
+    repo.upsert("u1", "artist", "周杰伦现场版", "like")
+    repo.upsert("u1", "artist", "最喜欢周杰伦", "like")
+
+    removed = repo.delete_by_value("u1", "周杰伦")
+    assert removed == 1
+    remaining = repo.list_for_user("u1")
+    remaining_values = sorted(r["value"] for r in remaining)
+    assert remaining_values == ["周杰伦现场版", "最喜欢周杰伦"]
+
+
+def test_delete_by_value_isolates_per_user(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "artist", "周杰伦", "like")
+    repo.upsert("u2", "artist", "周杰伦", "like")
+
+    removed = repo.delete_by_value("u1", "周杰伦")
+    assert removed == 1
+
+    # u1's row is gone, u2's row is untouched.
+    assert repo.list_for_user("u1") == []
+    assert [r["value"] for r in repo.list_for_user("u2")] == ["周杰伦"]
+
+
+def test_delete_by_value_covers_all_kinds(temp_db_path: Path) -> None:
+    """The same (user, value) may exist in multiple ``kind`` buckets if
+    it was re-stored (e.g. once as 'artist' and later as 'general'). Both
+    rows must be removed by a single delete_by_value() call.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "artist", "周杰伦", "like")
+    repo.upsert("u1", "general", "周杰伦", "dislike")
+
+    removed = repo.delete_by_value("u1", "周杰伦")
+    assert removed == 2
+    assert repo.list_for_user("u1") == []
+
+
+def test_delete_by_value_empty_raises(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "artist", "周杰伦", "like")
+    for empty in ("", "   ", None):
+        try:
+            repo.delete_by_value("u1", empty)  # type: ignore[arg-type]
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"expected ValueError for empty={empty!r}")
+    # Nothing was deleted by any of the empty attempts.
+    assert repo.list_for_user("u1") == [
+        {"kind": "artist", "value": "周杰伦", "sentiment": "like"}
+    ]
+
+
+def test_delete_by_value_nonexistent_returns_zero(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    assert repo.delete_by_value("u1", "不存在") == 0
