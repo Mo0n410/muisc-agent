@@ -1,0 +1,1 @@
+"""Music assistant package."""

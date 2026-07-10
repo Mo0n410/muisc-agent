@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import pytest
+
+from app.db import Database
+from app.intent_router import IntentRouter
+from app.llm.base import LLMError
+from app.llm.fake import FakeChatLLM
+from app.music.mock_provider import MockMusicProvider
+from app.music.player import FakePlayer
+from app.music.service import MusicService
+from app.orchestrator import Orchestrator
+from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.preference_repository import PreferenceRepository
+from app.schemas import IntentType
+
+
+def _build_orchestrator(
+    db: Database,
+    *,
+    llm: FakeChatLLM | None = None,
+    player: FakePlayer | None = None,
+) -> tuple[Orchestrator, FakePlayer, FakeChatLLM]:
+    fake_llm = llm or FakeChatLLM()
+    fake_player = player or FakePlayer()
+    provider = MockMusicProvider(playable_url="http://example/audio.mp3")
+    service = MusicService(provider=provider, player=fake_player, default_volume=60)
+    orch = Orchestrator(
+        router=IntentRouter(),
+        music_service=service,
+        conversation_repo=ConversationRepository(db),
+        preference_repo=PreferenceRepository(db),
+        llm=fake_llm,
+        max_context_messages=12,
+    )
+    return orch, fake_player, fake_llm
+
+
+@pytest.fixture
+def orch_pair(temp_db_path: Path):
+    db = Database(temp_db_path)
+    db.initialize()
+    return _build_orchestrator(db)
+
+
+# Local import to avoid collection-time confusion with Path type aliasing.
+from pathlib import Path  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_search_to_play_loop(orch_pair) -> None:
+    orch, player, _ = orch_pair
+    r1 = await orch.handle("u1", "s1", "搜索周杰伦")
+    assert r1.intent.type == IntentType.SEARCH_MUSIC
+    assert len(r1.tracks) >= 2
+
+    r2 = await orch.handle("u1", "s1", "播放第二首")
+    assert r2.intent.type == IntentType.PLAY
+    assert "稻香" in r2.reply
+    assert any(action[0] == "play" for action in player.actions)
+
+    r3 = await orch.handle("u1", "s1", "暂停")
+    assert "已暂停" in r3.reply
+    r4 = await orch.handle("u1", "s1", "继续播放")
+    assert "已继续播放" in r4.reply
+
+
+@pytest.mark.asyncio
+async def test_short_history_passed_to_llm(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    _, _, llm = _build_orchestrator(db)
+    orch, _, _ = _build_orchestrator(db, llm=llm)
+    await orch.handle("u1", "s1", "你好")
+    await orch.handle("u1", "s1", "今天心情不太好")
+    # The second call should have one history item from the previous user msg
+    # plus the previous assistant reply.
+    assert len(llm.calls) == 2
+    second_history = llm.calls[1]["history"]
+    assert any(m["role"] == "user" and m["content"] == "你好" for m in second_history)
+    assert any(m["role"] == "assistant" for m in second_history)
+    # The current input should NOT appear inside history.
+    assert all(m["content"] != "今天心情不太好" for m in second_history)
+
+
+@pytest.mark.asyncio
+async def test_remember_preference_persists(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+    response = await orch.handle("u1", "s1", "我喜欢周杰伦")
+    assert response.intent.type == IntentType.REMEMBER_PREFERENCE
+    assert "记住了" in response.reply
+    rows = db.fetchall(
+        "SELECT sentiment, value, kind FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert len(rows) == 1
+    assert rows[0]["value"] == "周杰伦"
+    assert rows[0]["sentiment"] == "like"
+
+
+@pytest.mark.asyncio
+async def test_long_term_preferences_passed_to_llm(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    _, _, llm = _build_orchestrator(db)
+    orch, _, _ = _build_orchestrator(db, llm=llm)
+    await orch.handle("u1", "s1", "我喜欢周杰伦")
+    await orch.handle("u1", "s1", "今天心情不太好")
+    last_call = llm.calls[-1]
+    assert any(
+        p.get("value") == "周杰伦" and p.get("sentiment") == "like"
+        for p in last_call["preferences"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_llm_failure_does_not_break_music(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class BrokenLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            raise LLMError("network down")
+
+    orch, player, _ = _build_orchestrator(db, llm=BrokenLLM())
+    # Chat intent must fall back to a friendly error message.
+    response = await orch.handle("u1", "s1", "随便聊聊")
+    assert "聊天服务暂时不可用" in response.reply
+
+    # Music intents should still work.
+    await orch.handle("u1", "s1", "搜索周杰伦")
+    play = await orch.handle("u1", "s1", "播放第一首")
+    assert play.intent.type == IntentType.PLAY
+    assert any(action[0] == "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_provider_failure_returns_friendly_message(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class BrokenProvider(MockMusicProvider):
+        async def search(self, query, limit=10):
+            raise RuntimeError("upstream down")
+
+    fake_llm = FakeChatLLM()
+    fake_player = FakePlayer()
+    service = MusicService(provider=BrokenProvider(), player=fake_player)
+    orch = Orchestrator(
+        router=IntentRouter(),
+        music_service=service,
+        conversation_repo=ConversationRepository(db),
+        preference_repo=PreferenceRepository(db),
+        llm=fake_llm,
+        max_context_messages=12,
+    )
+    response = await orch.handle("u1", "s1", "搜索周杰伦")
+    assert "音乐服务暂时不可用" in response.reply
+
+
+@pytest.mark.asyncio
+async def test_user_and_assistant_messages_saved(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+    await orch.handle("u1", "s1", "搜索周杰伦")
+    await orch.handle("u1", "s1", "随便聊聊")
+    rows = db.fetchall(
+        "SELECT role, content FROM messages WHERE session_id = ? ORDER BY id",
+        ("s1",),
+    )
+    roles = [row["role"] for row in rows]
+    contents = [row["content"] for row in rows]
+    assert roles == ["user", "assistant", "user", "assistant"]
+    assert "搜索周杰伦" in contents
+    assert any("找到以下歌曲" in c for c in contents)
+    assert "随便聊聊" in contents
+
+
+@pytest.mark.asyncio
+async def test_current_input_not_duplicated_in_history(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    _, _, llm = _build_orchestrator(db)
+    orch, _, _ = _build_orchestrator(db, llm=llm)
+    await orch.handle("u1", "s1", "今天心情不太好")
+    last_call = llm.calls[-1]
+    assert all(m["content"] != "今天心情不太好" for m in last_call["history"])
+    assert last_call["user_text"] == "今天心情不太好"
+
+
+@pytest.mark.asyncio
+async def test_volume_out_of_range_friendly(orch_pair) -> None:
+    orch, _, _ = orch_pair
+    response = await orch.handle("u1", "s1", "音量101")
+    assert "0～100" in response.reply
+
+
+@pytest.mark.asyncio
+async def test_preferences_isolated_per_user(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    _, _, llm = _build_orchestrator(db)
+    orch, _, _ = _build_orchestrator(db, llm=llm)
+    # save preferences for two different users, then trigger a chat for each
+    await orch.handle("u1", "s1", "我喜欢周杰伦")
+    await orch.handle("u2", "s2", "我喜欢陈奕迅")
+    await orch.handle("u1", "s1", "随便聊聊")
+    await orch.handle("u2", "s2", "随便聊聊")
+
+    # Last two llm calls should be the two chat requests, in order
+    u1_call = llm.calls[-2]
+    u2_call = llm.calls[-1]
+    assert u1_call["user_text"] == "随便聊聊"
+    assert u2_call["user_text"] == "随便聊聊"
+    u1_values = {p["value"] for p in u1_call["preferences"]}
+    u2_values = {p["value"] for p in u2_call["preferences"]}
+    assert "周杰伦" in u1_values
+    assert "陈奕迅" not in u1_values
+    assert "陈奕迅" in u2_values
+    assert "周杰伦" not in u2_values
