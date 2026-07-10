@@ -7,14 +7,16 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from app.builders import (
+    build_llm,
+    build_music_provider,
+    build_player,
+)
 from app.config import Settings, get_settings
 from app.db import Database
 from app.intent_router import IntentRouter
-from app.llm.base import ChatLLM
 from app.llm.fake import FakeChatLLM
-from app.llm.gemini import GeminiChatLLM
-from app.music.music_provider_factory import build_music_provider
-from app.music.player import AudioPlayer, MpvPlayer, PlayerError
+from app.music.player import PlayerError
 from app.music.service import MusicService
 from app.orchestrator import Orchestrator
 from app.repositories.conversation_repository import ConversationRepository
@@ -22,20 +24,6 @@ from app.repositories.preference_repository import PreferenceRepository
 from app.schemas import ChatRequest, ChatResponse, HealthResponse, PlaybackStateDTO
 
 logger = logging.getLogger(__name__)
-
-
-def build_llm(settings: Settings) -> ChatLLM:
-    provider = (settings.llm_provider or "fake").lower()
-    if provider == "gemini":
-        return GeminiChatLLM(api_key=settings.gemini_api_key, model=settings.gemini_model)
-    return FakeChatLLM()
-
-
-def build_player(settings: Settings) -> AudioPlayer:
-    backend = (settings.player_backend or "mpv").lower()
-    if backend != "mpv":
-        raise RuntimeError(f"unsupported player backend: {backend}")
-    return MpvPlayer(mpv_binary=settings.mpv_binary)
 
 
 @asynccontextmanager

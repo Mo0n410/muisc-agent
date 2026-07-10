@@ -6,14 +6,11 @@ import signal
 import sys
 import uuid
 
+from app.builders import build_llm, build_music_provider, build_player
 from app.config import get_settings
 from app.db import Database
 from app.intent_router import IntentRouter
-from app.llm.base import ChatLLM
-from app.llm.fake import FakeChatLLM
-from app.llm.gemini import GeminiChatLLM
-from app.music.music_provider_factory import build_music_provider
-from app.music.player import AudioPlayer, MpvPlayer, PlayerError
+from app.music.player import AudioPlayer, PlayerError
 from app.music.service import MusicService
 from app.orchestrator import Orchestrator
 from app.repositories.conversation_repository import ConversationRepository
@@ -33,16 +30,8 @@ def _build_orchestrator() -> tuple[Orchestrator, AudioPlayer]:
     db.initialize()
 
     provider = build_music_provider(settings)
-    backend = (settings.player_backend or "mpv").lower()
-    if backend == "mpv":
-        player: AudioPlayer = MpvPlayer(mpv_binary=settings.mpv_binary)
-    else:
-        raise RuntimeError(f"unsupported player backend: {backend}")
-
-    if (settings.llm_provider or "gemini").lower() == "gemini":
-        llm: ChatLLM = GeminiChatLLM(api_key=settings.gemini_api_key, model=settings.gemini_model)
-    else:
-        llm = FakeChatLLM()
+    player: AudioPlayer = build_player(settings)
+    llm = build_llm(settings)
 
     service = MusicService(provider=provider, player=player, default_volume=settings.default_volume)
     orchestrator = Orchestrator(

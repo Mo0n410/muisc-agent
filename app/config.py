@@ -29,6 +29,7 @@ class Settings(BaseSettings):
 
     player_backend: str = Field(default="mpv")
     mpv_binary: str = Field(default="mpv")
+    mpv_socket_dir: str = Field(default="/tmp")
     default_volume: int = Field(default=60, ge=0, le=100)
 
     max_context_messages: int = Field(default=12, ge=1)

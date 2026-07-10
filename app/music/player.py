@@ -5,14 +5,28 @@ import asyncio
 import json
 import logging
 import os
+import secrets
 import shutil
-import tempfile
-import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
+
+
+# macOS / most Linuxes cap AF_UNIX sun_path at 104 bytes; the path itself must
+# be safely below that. We refuse to even attempt starting mpv when the resolved
+# socket path would be too long, so failures surface synchronously.
+DEFAULT_SOCKET_DIR = Path("/tmp")
+MAX_SOCKET_PATH_BYTES = 90
+_COUNTER_LOCK: asyncio.Lock | None = None
+
+
+def _get_counter_lock() -> asyncio.Lock:
+    global _COUNTER_LOCK
+    if _COUNTER_LOCK is None:
+        _COUNTER_LOCK = asyncio.Lock()
+    return _COUNTER_LOCK
 
 
 class PlayerError(RuntimeError):
@@ -99,7 +113,17 @@ class _MpvProcess:
 
 
 class MpvPlayer(AudioPlayer):
-    """mpv-based audio player using JSON IPC over a Unix socket."""
+    """mpv-based audio player using JSON IPC over a Unix socket.
+
+    Socket paths default to ``/tmp/ma-mpv-<pid>-<suffix>.sock`` so that the
+    resolved AF_UNIX path stays well under the 104-byte macOS / Linux limit.
+    The directory can be overridden via ``socket_dir`` (or the
+    ``MPV_SOCKET_DIR`` env var consumed by the application factory). The
+    resolved path is checked eagerly — too-long paths raise PlayerError
+    immediately instead of failing on mpv IPC connect timeout.
+    """
+
+    _per_process_counter: dict[int, int] = {}
 
     def __init__(
         self,
@@ -109,10 +133,26 @@ class MpvPlayer(AudioPlayer):
     ) -> None:
         self._mpv_binary = mpv_binary
         self._idle_timeout_seconds = idle_timeout_seconds
-        self._socket_dir = socket_dir or Path(tempfile.gettempdir()) / "music-assistant-mpv"
+        self._socket_dir = Path(socket_dir) if socket_dir is not None else DEFAULT_SOCKET_DIR
+        # Reserve a prefix once so the first play() call doesn't recompute it.
+        self._socket_prefix = f"ma-mpv-{os.getpid()}-{secrets.token_hex(4)}"
+        # Length-validate BEFORE mkdir so we don't try to create a directory
+        # on a path that obviously can't be used.
+        self._validate_socket_prefix()
         self._socket_dir.mkdir(parents=True, exist_ok=True)
+        # Resolve mpv binary eagerly so misconfiguration surfaces immediately.
+        self._mpv_path = self._resolve_mpv()
         self._proc: _MpvProcess | None = None
         self._start_lock = asyncio.Lock()
+
+    def _validate_socket_prefix(self) -> None:
+        sample = self._socket_dir / f"{self._socket_prefix}.sock"
+        encoded = str(sample).encode("utf-8")
+        if len(encoded) >= MAX_SOCKET_PATH_BYTES:
+            raise PlayerError(
+                f"mpv IPC socket path too long ({len(encoded)} bytes): {sample}. "
+                f"Set MPV_SOCKET_DIR to a shorter directory."
+            )
 
     async def play(self, url: str, volume: int) -> None:
         if not url:
@@ -136,7 +176,9 @@ class MpvPlayer(AudioPlayer):
             return
         try:
             await self._send_command(proc, ["quit"])
-        except PlayerError:
+        except (PlayerError, OSError):
+            # The IPC socket may already be gone (mpv crashed, test cleanup),
+            # or simply unreadable. We still want to tear down the process.
             pass
         finally:
             await self._cleanup_proc()
@@ -164,11 +206,11 @@ class MpvPlayer(AudioPlayer):
 
     async def _restart_with(self, url: str, volume: int) -> None:
         await self.stop()
-        mpv_path = self._resolve_mpv()
         socket_path = self._make_socket_path()
         socket_path_lock_path = socket_path.with_suffix(socket_path.suffix + ".lock")
+        self._cleanup_stale_socket(socket_path, socket_path_lock_path)
         command = [
-            mpv_path,
+            self._mpv_path,
             "--no-video",
             "--no-terminal",
             "--idle=yes",
@@ -197,7 +239,22 @@ class MpvPlayer(AudioPlayer):
         proc.reader_task = asyncio.create_task(self._drain_stderr(process))
 
     def _make_socket_path(self) -> Path:
-        return self._socket_dir / f"mpv-{os.getpid()}-{uuid.uuid4().hex}.sock"
+        # Append a monotonically increasing suffix so concurrent MpvPlayer
+        # instances in the same process don't collide, while keeping the path
+        # short. The prefix was length-checked in __init__.
+        _get_counter_lock()  # ensure lock is initialised
+        counter = self._per_process_counter.get(os.getpid(), 0) + 1
+        self._per_process_counter[os.getpid()] = counter
+        return self._socket_dir / f"{self._socket_prefix}-{counter}.sock"
+
+    @staticmethod
+    def _cleanup_stale_socket(socket_path: Path, lock_path: Path) -> None:
+        for stale in (socket_path, lock_path):
+            try:
+                if stale.exists() or stale.is_symlink():
+                    stale.unlink()
+            except FileNotFoundError:
+                pass
 
     async def _wait_for_socket(self, proc: _MpvProcess, timeout: float = 5.0) -> None:
         deadline = asyncio.get_event_loop().time() + timeout
