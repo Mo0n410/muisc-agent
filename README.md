@@ -46,7 +46,7 @@ cp .env.example .env
 ```text
 LLM_PROVIDER=gemini
 GEMINI_API_KEY=your-key
-GEMINI_MODEL=gemini-2.0-flash     # 或其他 google-genai 支持的模型
+GEMINI_MODEL=gemini-3.5-flash     # 或其他 google-genai 支持的模型
 ```
 
 - `GEMINI_MODEL` 完全由环境变量决定，业务代码不硬编码任何模型名。
@@ -130,7 +130,7 @@ scripts/smoke_test.py
 |----------------------------------------------|------------------------------------------------------------|
 | `未找到 mpv，请先执行 brew install mpv`         | 播放器二进制缺失；安装 `mpv` 或设置 `MPV_BINARY` 指向可执行文件 |
 | `聊天服务暂时不可用`                            | `GEMINI_API_KEY` 为空或模型名错误；检查 `.env` 并查看启动日志 |
-| `Gemini 调用失败: 404 NOT_FOUND`              | `GEMINI_MODEL` 不是 google-genai 支持的模型；改成 `gemini-2.0-flash` 等已验证模型 |
+| `Gemini 调用失败: 404 NOT_FOUND`              | `GEMINI_MODEL` 不是 google-genai 支持的模型；改成 `gemini-3.5-flash` 等已验证模型 |
 | `音乐服务暂时不可用`                            | `MUSIC_PROVIDER=api_enhanced` 但上游不可达；检查 `MUSIC_API_BASE_URL` 或暂时切回 `mock` |
 | `「xxx」当前不可播放`                          | 歌曲没有可播放 URL（VIP / 无版权）；换一个搜索词即可 |
 | CLI / API 输出 `Traceback...`                | 提交 bug；本项目在任何业务路径都应返回友好中文错误，不会泄露堆栈 |
