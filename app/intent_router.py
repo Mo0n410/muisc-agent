@@ -26,6 +26,55 @@ _QUEUE_KEYWORDS = ("播放列表", "当前队列", "播放队列")
 _NEXT_KEYWORDS = ("下一首", "切下一首")
 _PREVIOUS_KEYWORDS = ("上一首", "切上一首")
 
+# Question words that strongly suggest the sentence is a *question about* a
+# preference, not an explicit statement of one. We deliberately do NOT use
+# single-character pronouns ("哪", "几") as substring markers — that would
+# reject legitimate names like "哪吒" / "几米" / "五月天". Instead we only
+# treat values as "question values" when they are *purely* interrogative:
+#
+#   * the whole value is one of the standalone pronouns (谁 / 什么)
+#   * the whole value matches a clearly interrogative structure
+#     (哪个 / 哪一位 / 哪一首 / 哪些 + noun, 几 + measure word, 多少, …)
+#
+# This list must be a *whole-value* list, never a substring bag.
+_QUESTION_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^谁[吗的]?$"),
+    re.compile(r"^什么[啊呢吗]?$"),
+    re.compile(r"^哪(?:个|一位|一首|一支|一部|一家|一些|些)$"),
+    # "哪个歌手" / "哪首歌" / "哪支乐队" etc. — quantifier and noun glued together.
+    re.compile(r"^哪个(?:歌手|明星|乐队|歌|歌曲|演员)$"),
+    re.compile(r"^哪一首$"),
+    re.compile(r"^哪一支$"),
+    re.compile(r"^哪一部$"),
+    re.compile(r"^哪些(?:歌手|明星|乐队|歌|歌曲|演员)?$"),
+    re.compile(r"^几(?:首|个|位|支|部|家|种|次)?(?:歌|歌曲|歌手|明星|乐队|演员)?$"),
+    re.compile(r"^多少(?:首|个|位|支|部|家|种|次)?(?:歌|歌曲|歌手|明星|乐队|演员)?$"),
+    # "什么乐队" / "什么歌" — "什么" + any noun, treated as ambiguous.
+    re.compile(r"^什么(?:乐队|歌手|歌|歌曲|明星|演员|专辑)$"),
+)
+
+# Explicit commands the user uses to ask us to remember a preference. Used
+# as prefix anchors for the "记住我喜欢 X" / "请记住我不喜欢 X" family.
+_REMEMBER_VERBS = ("记住", "请记住", "帮我记住", "麻烦记住", "记一下")
+
+# Like / dislike statement patterns. We require "我喜欢" or "我不喜欢" to
+# appear either at the start of the sentence or directly after one of the
+# "记住"-style verbs; never anywhere in the middle of a question.
+_DISLIKE_PATTERNS = (
+    re.compile(r"^我不喜欢\s*(?P<value>.+)$"),
+    re.compile(r"^我不爱听\s*(?P<value>.+)$"),
+    re.compile(r"^不爱听\s*(?P<value>.+)$"),
+    re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*(?:我)?不喜欢\s*(?P<value>.+)$"),
+    re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*(?:我)?不爱听\s*(?P<value>.+)$"),
+)
+_LIKE_PATTERNS = (
+    re.compile(r"^我喜欢\s*(?P<value>.+)$"),
+    re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*我喜欢\s*(?P<value>.+)$"),
+)
+
+# Punctuation-only / whitespace that we should treat as "no value".
+_PUNCT_ONLY = re.compile(r"^[\s\W_]+$", re.UNICODE)
+
 
 def parse_ordinal(text: str) -> int | None:
     """Map a user-facing ordinal like 第二首 / 第2首 to a 0-based index.
@@ -46,12 +95,70 @@ def parse_ordinal(text: str) -> int | None:
     return None
 
 
-def _extract_after(text: str, marker_regex: str) -> str | None:
-    pattern = re.compile(marker_regex)
-    match = pattern.search(text)
-    if match is None:
-        return None
-    return text[match.end():].strip() or None
+_TRAILING_PUNCT = "。.，,！!？?；;：: \t\u3000"
+
+
+def _strip_trailing_punct(text: str) -> str:
+    return text.rstrip(_TRAILING_PUNCT)
+
+
+def _is_question(text: str) -> bool:
+    """Heuristic: does this sentence look like a question?
+
+    We consider a sentence a question only when:
+      * it ends with "吗" / "?" / "？" (after stripping trailing punctuation
+        like "。" / "！" / "，" / "；" / "：" / whitespace); OR
+      * its *whole* content is a question form (a bare pronoun, or a
+        structure like "哪个歌手" / "几首歌" / "多少首歌").
+
+    We do NOT treat single-character pronouns like "哪" or "几" as
+    substring markers, because that would reject legitimate names such as
+    "哪吒", "几米" or "五月天".
+    """
+    stripped = _strip_trailing_punct(text)
+    if not stripped:
+        return False
+    if stripped.endswith("吗") or stripped.endswith("?") or stripped.endswith("？"):
+        return True
+    return _is_question_value(stripped)
+
+
+def _is_question_value(value: str) -> bool:
+    """Is ``value`` itself a pure interrogative form (whole-value match)?"""
+    normalized = value.strip().rstrip("。.,，、!?！？；;：:")
+    if not normalized:
+        return False
+    return any(p.match(normalized) for p in _QUESTION_VALUE_PATTERNS)
+
+
+def _strip_tail_punct(value: str) -> str:
+    return value.rstrip("。.,，、!?！？；;：:\u3000 \t")
+
+
+def _extract_preference_value(
+    text: str, patterns: tuple[re.Pattern[str], ...]
+) -> str | None:
+    """Return the captured value if any pattern matches the whole sentence.
+
+    The captured value is rejected (returns None) if it is:
+      * empty or punctuation-only, OR
+      * a pure interrogative form ("谁", "什么", "哪个", "几首", "多少首歌", …).
+
+    This lets names like "哪吒" / "几米" / "五月天" through while still
+    keeping "我喜欢谁" / "我喜欢几首歌" as a CHAT intent.
+    """
+    for pattern in patterns:
+        match = pattern.match(text)
+        if match is None:
+            continue
+        value = match.group("value")
+        cleaned = _strip_tail_punct(value).strip()
+        if not cleaned or _PUNCT_ONLY.match(cleaned):
+            return None
+        if _is_question_value(cleaned):
+            return None
+        return cleaned
+    return None
 
 
 def _kind_from_text(value: str) -> str:
@@ -92,28 +199,29 @@ class IntentRouter:
     def route(self, text: str) -> Intent:
         normalized = text.strip()
 
-        # 1) Dislike preferences first so "我不喜欢 X" isn't misread as chat.
-        if "我不喜欢" in normalized or "不爱听" in normalized:
-            value = _extract_after(normalized, r"(我不喜欢|不爱听)")
-            if value:
+        # ---- Preference rules -----------------------------------------
+        # A preference statement must be an explicit assertion ("我喜欢 X")
+        # or an explicit memory command ("记住我喜欢 X"). Anything that
+        # smells like a question falls through to CHAT — we'd rather send
+        # the user to the LLM than poison the long-term memory with a
+        # half-formed value like "谁吗" or "什么吗".
+        if not _is_question(normalized):
+            dislike_value = _extract_preference_value(normalized, _DISLIKE_PATTERNS)
+            if dislike_value is not None:
                 return Intent(
                     type=IntentType.REMEMBER_PREFERENCE,
-                    preference_kind=_kind_from_text(value),
-                    preference_value=value,
+                    preference_kind=_kind_from_text(dislike_value),
+                    preference_value=dislike_value,
                     preference_sentiment="dislike",
                     raw_text=text,
                 )
 
-        # 2) Like preferences, including the "记住" prefix variant.
-        if "我喜欢" in normalized or "记住我喜欢" in normalized or re.search(
-            r"记住.*?我喜欢", normalized
-        ):
-            value = _extract_after(normalized, r"(记住.*?)?我喜欢")
-            if value:
+            like_value = _extract_preference_value(normalized, _LIKE_PATTERNS)
+            if like_value is not None:
                 return Intent(
                     type=IntentType.REMEMBER_PREFERENCE,
-                    preference_kind=_kind_from_text(value),
-                    preference_value=value,
+                    preference_kind=_kind_from_text(like_value),
+                    preference_value=like_value,
                     preference_sentiment="like",
                     raw_text=text,
                 )

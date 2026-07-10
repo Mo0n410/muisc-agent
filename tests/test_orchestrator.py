@@ -221,3 +221,72 @@ async def test_preferences_isolated_per_user(temp_db_path: Path) -> None:
     assert "陈奕迅" not in u1_values
     assert "陈奕迅" in u2_values
     assert "周杰伦" not in u2_values
+
+
+# ---------------------------------------------------------------- regression
+
+
+@pytest.mark.asyncio
+async def test_question_about_like_does_not_pollute_preferences(temp_db_path: Path) -> None:
+    """Regression: a question about a stored preference must NOT write a new
+    preference row whose value is a question fragment like "谁吗".
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    _, _, llm = _build_orchestrator(db)
+    orch, _, _ = _build_orchestrator(db, llm=llm)
+
+    # 1) explicit statement writes a real preference
+    first = await orch.handle("u1", "s1", "我喜欢周杰伦")
+    assert first.intent.type.value == "remember_preference"
+    rows = db.fetchall(
+        "SELECT value, sentiment FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert [r["value"] for r in rows] == ["周杰伦"]
+    assert rows[0]["sentiment"] == "like"
+
+    # 2) a follow-up question about the same preference must route to CHAT
+    second = await orch.handle("u1", "s1", "你还记得我喜欢谁吗")
+    assert second.intent.type.value == "chat", second.intent
+    assert second.intent.preference_value is None
+    assert second.intent.preference_sentiment is None
+
+    # 3) the preferences table must be untouched
+    rows_after = db.fetchall(
+        "SELECT value, sentiment FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert [r["value"] for r in rows_after] == ["周杰伦"]
+    assert rows_after[0]["sentiment"] == "like"
+
+    # 4) the chat call still received the saved "周杰伦" preference
+    assert llm.calls, "chat should have invoked the LLM"
+    last_call = llm.calls[-1]
+    assert last_call["user_text"] == "你还记得我喜欢谁吗"
+    values_in_llm = {p["value"] for p in last_call["preferences"]}
+    assert "周杰伦" in values_in_llm
+    assert "谁吗" not in values_in_llm
+
+
+@pytest.mark.asyncio
+async def test_question_about_dislike_does_not_pollute_preferences(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    _, _, llm = _build_orchestrator(db)
+    orch, _, _ = _build_orchestrator(db, llm=llm)
+
+    await orch.handle("u1", "s1", "我不喜欢摇滚")
+    rows = db.fetchall(
+        "SELECT value FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert [r["value"] for r in rows] == ["摇滚"]
+
+    second = await orch.handle("u1", "s1", "还记得我不喜欢什么吗")
+    assert second.intent.type.value == "chat"
+    rows_after = db.fetchall(
+        "SELECT value FROM preferences WHERE user_id = ?",
+        ("u1",),
+    )
+    assert [r["value"] for r in rows_after] == ["摇滚"]
