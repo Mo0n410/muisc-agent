@@ -4,7 +4,7 @@ import pytest
 
 from app.music.mock_provider import MockMusicProvider
 from app.music.player import FakePlayer
-from app.music.service import STATUS_PAUSED, STATUS_PLAYING, MusicService
+from app.music.service import STATUS_IDLE, STATUS_PAUSED, STATUS_PLAYING, MusicService
 
 
 @pytest.fixture
@@ -155,3 +155,48 @@ async def test_playable_url_missing_returns_friendly_message() -> None:
     assert "不可播放" in result.reply
     snap = await svc.snapshot_dto("s1")
     assert snap.status != STATUS_PLAYING
+
+
+# ----------------------------------------------------- now_playing paused vs idle
+
+
+@pytest.mark.asyncio
+async def test_now_playing_when_paused_reports_current_track() -> None:
+    """When the runtime status is paused we must still tell the user which
+    track is currently selected; we do NOT say "no song playing".
+    """
+    provider = MockMusicProvider(playable_url="http://example/audio.mp3")
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+    await service.search("s1", "周杰伦", limit=10)
+    await service.play("s1", index=0)
+    await service.pause("s1")
+
+    snap = await service.snapshot_dto("s1")
+    assert snap.status == STATUS_PAUSED
+
+    result = await service.now_playing("s1")
+    assert "晴天" in result.reply
+    assert "已暂停" in result.reply
+    # queue / queue_index are preserved.
+    assert result.playback.current_track is not None
+    assert result.playback.current_track.name == "晴天"
+    assert result.playback.queue_index == 0
+
+
+@pytest.mark.asyncio
+async def test_now_playing_when_idle_says_no_song() -> None:
+    provider = MockMusicProvider(playable_url="http://example/audio.mp3")
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+    await service.search("s1", "周杰伦", limit=10)
+    await service.play("s1", index=0)
+    # Simulate the underlying player finishing the track on its own.
+    player.simulate_track_finished = True
+
+    result = await service.now_playing("s1")
+    assert "当前没有正在播放的歌曲" in result.reply
+    assert result.playback.status == STATUS_IDLE
+    # queue / current_track are still preserved.
+    assert result.playback.current_track is not None
+    assert result.playback.queue_index == 0

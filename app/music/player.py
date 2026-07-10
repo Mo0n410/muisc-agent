@@ -33,6 +33,16 @@ class PlayerError(RuntimeError):
     """Raised when the local audio player cannot fulfil a request."""
 
 
+# Runtime status reported by the underlying player. Kept in this module so
+# both AudioPlayer subclasses and MusicService can import them without
+# forming an import cycle (service.py imports these constants; player.py
+# does not import from service.py).
+STATUS_PLAYING = "playing"
+STATUS_PAUSED = "paused"
+STATUS_IDLE = "idle"
+_VALID_STATUSES = (STATUS_PLAYING, STATUS_PAUSED, STATUS_IDLE)
+
+
 class AudioPlayer(abc.ABC):
     @abc.abstractmethod
     async def play(self, url: str, volume: int) -> None:
@@ -58,6 +68,20 @@ class AudioPlayer(abc.ABC):
     async def close(self) -> None:
         raise NotImplementedError
 
+    @abc.abstractmethod
+    async def get_status(self) -> str:
+        """Return the *runtime* status of the underlying player.
+
+        Allowed values: ``"playing"``, ``"paused"``, ``"idle"``.
+
+        Subclasses must NOT mutate the session-level state — that is the
+        responsibility of MusicService. Implementations should raise
+        :class:`PlayerError` when the runtime status genuinely cannot be
+        determined (e.g. transient IPC failure); callers decide how to
+        handle that.
+        """
+        raise NotImplementedError
+
 
 class FakePlayer(AudioPlayer):
     """In-memory recorder used by tests."""
@@ -66,11 +90,15 @@ class FakePlayer(AudioPlayer):
         self.actions: list[tuple[str, dict[str, Any]]] = []
         self._is_paused = False
         self._current_url: str | None = None
+        # Override hook: tests can set this to simulate the underlying player
+        # having finished the current track on its own (no explicit stop()).
+        self.simulate_track_finished: bool = False
 
     async def play(self, url: str, volume: int) -> None:
         self.actions.append(("play", {"url": url, "volume": volume}))
         self._current_url = url
         self._is_paused = False
+        self.simulate_track_finished = False
 
     async def pause(self) -> None:
         self.actions.append(("pause", {}))
@@ -84,12 +112,25 @@ class FakePlayer(AudioPlayer):
         self.actions.append(("stop", {}))
         self._current_url = None
         self._is_paused = False
+        self.simulate_track_finished = False
 
     async def set_volume(self, volume: int) -> None:
         self.actions.append(("set_volume", {"volume": volume}))
 
     async def close(self) -> None:
         self.actions.append(("close", {}))
+        self._current_url = None
+        self._is_paused = False
+
+    async def get_status(self) -> str:
+        # Natural end-of-track simulates a player that finished its current
+        # track without an explicit stop(). After that we behave like the
+        # process is gone: idle, regardless of the previous pause flag.
+        if self.simulate_track_finished or self._current_url is None:
+            return STATUS_IDLE
+        if self._is_paused:
+            return STATUS_PAUSED
+        return STATUS_PLAYING
 
     @property
     def current_url(self) -> str | None:
@@ -190,6 +231,93 @@ class MpvPlayer(AudioPlayer):
             return
         await self._send_command(proc, ["set_property", "volume", volume])
         proc.current_volume = volume
+
+    async def get_status(self) -> str:
+        """Query mpv for the *current* runtime status.
+
+        Behaviour:
+          * No recorded process → ``"idle"`` (nothing was ever started, or
+            it has been fully cleaned up).
+          * The recorded subprocess has exited → tear it down and return
+            ``"idle"``. We do NOT keep reporting "playing" for a dead
+            process.
+          * Otherwise ask mpv via JSON IPC:
+              - ``idle-active`` is True  → ``"idle"`` (track finished
+                naturally or the player was started without a file).
+              - ``pause`` is True        → ``"paused"``.
+              - otherwise                → ``"playing"``.
+
+        If an IPC call fails we distinguish two cases:
+
+          * The mpv process has since exited, or the IPC socket file is
+            gone — both are evidence that the player is no longer
+            reachable. We clean up the recorded process and return
+            ``"idle"``.
+          * The mpv process is still alive AND the socket file still
+            exists — the failure is a transient protocol / socket error
+            and the *true* status is unknown. We must NOT mark the
+            session as idle, and we must NOT kill the running mpv. We
+            raise :class:`PlayerError` and let the caller (MusicService)
+            keep the previous status.
+        """
+        proc = self._proc
+        if proc is None:
+            return STATUS_IDLE
+        if proc.process.returncode is not None:
+            # mpv already exited; clean up and report idle. We do this
+            # synchronously here so subsequent get_status() calls see a
+            # consistent picture.
+            await self._cleanup_proc()
+            return STATUS_IDLE
+
+        try:
+            idle_response = await self._send_command(
+                proc, ["get_property", "idle-active"]
+            )
+        except (PlayerError, OSError) as exc:
+            if self._proc_is_truly_gone(proc):
+                logger.info(
+                    "mpv IPC failed and the process/socket is gone: %s", exc
+                )
+                await self._cleanup_proc()
+                return STATUS_IDLE
+            raise PlayerError("无法查询 mpv 播放状态") from exc
+
+        idle_active = bool(idle_response.get("data"))
+        if idle_active:
+            return STATUS_IDLE
+
+        try:
+            pause_response = await self._send_command(
+                proc, ["get_property", "pause"]
+            )
+        except (PlayerError, OSError) as exc:
+            if self._proc_is_truly_gone(proc):
+                logger.info(
+                    "mpv IPC failed and the process/socket is gone: %s", exc
+                )
+                await self._cleanup_proc()
+                return STATUS_IDLE
+            raise PlayerError("无法查询 mpv 播放状态") from exc
+        is_paused = bool(pause_response.get("data"))
+        return STATUS_PAUSED if is_paused else STATUS_PLAYING
+
+    @staticmethod
+    def _proc_is_truly_gone(proc: _MpvProcess) -> bool:
+        """Has the recorded mpv process actually disappeared?
+
+        Used by ``get_status`` to decide whether a failed IPC call is
+        evidence the player is gone (clean up + idle) or just a transient
+        protocol error (raise PlayerError, do not touch the process).
+        """
+        if proc.process.returncode is not None:
+            return True
+        try:
+            return not proc.socket_path.exists()
+        except OSError:
+            # If we cannot stat the socket, treat it as gone — there is
+            # no point keeping a recorded process we can no longer talk to.
+            return True
 
     async def close(self) -> None:
         await self.stop()

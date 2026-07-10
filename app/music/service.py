@@ -65,6 +65,32 @@ class MusicService:
                 self._locks[session_id] = lock
             return state, lock
 
+    async def _refresh_runtime_status(self, state: SessionMusicState) -> None:
+        """Synchronise ``state.status`` with the actual player runtime.
+
+        We synchronously ask the player what it is doing right now. A
+        successful answer overwrites ``state.status`` (so a track that
+        finished naturally is reflected as "idle"). When the player cannot
+        report its status (transient IPC failure, PlayerError), we keep
+        the previous status and just log a warning — we never let a
+        temporary probe error turn a real "playing" session into "idle".
+        """
+        try:
+            runtime = await self._player.get_status()
+        except PlayerError as exc:
+            logger.warning(
+                "player.get_status failed; keeping previous status: %s", exc
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "player.get_status raised unexpectedly; keeping previous status: %s",
+                exc,
+            )
+            return
+        if runtime in (STATUS_IDLE, STATUS_PAUSED, STATUS_PLAYING):
+            state.status = runtime
+
     async def search(self, session_id: str, query: str, limit: int) -> PlayResult:
         state, lock = await self._state_for(session_id)
         async with lock:
@@ -166,6 +192,7 @@ class MusicService:
     async def pause(self, session_id: str) -> PlayResult:
         state, lock = await self._state_for(session_id)
         async with lock:
+            await self._refresh_runtime_status(state)
             if state.status != STATUS_PLAYING or state.queue_index is None:
                 return PlayResult(
                     reply="当前没有正在播放的歌曲。",
@@ -185,6 +212,7 @@ class MusicService:
     async def resume(self, session_id: str) -> PlayResult:
         state, lock = await self._state_for(session_id)
         async with lock:
+            await self._refresh_runtime_status(state)
             if state.status == STATUS_PAUSED:
                 try:
                     await self._player.resume()
@@ -196,9 +224,8 @@ class MusicService:
                     reply=f"已继续播放：{self._track_label(track)}" if track else "已继续播放。",
                     playback=self.snapshot(state),
                 )
-            # If nothing is paused but we have a current track, just replay it.
-            if state.queue and state.queue_index is not None:
-                return await self._play_track(state, state.queue[state.queue_index], rebuild_queue=False)
+            # IDLE (track finished naturally) or no queue: do NOT auto-restart
+            # playback. Phase 1 explicitly does not implement auto-next.
             return PlayResult(
                 reply="当前没有可继续的歌曲。",
                 playback=self.snapshot(state),
@@ -251,37 +278,51 @@ class MusicService:
             )
 
     async def now_playing(self, session_id: str) -> PlayResult:
-        state, _ = await self._state_for(session_id)
-        if state.queue_index is None or not state.queue:
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            await self._refresh_runtime_status(state)
+            # Only IDLE means "nothing to report". When the track is paused
+            # we still want to tell the user which song it is, and queue
+            # / queue_index are not touched.
+            if state.status == STATUS_IDLE:
+                return PlayResult(
+                    reply="当前没有正在播放的歌曲。",
+                    playback=self.snapshot(state),
+                )
+            if state.queue_index is None or not state.queue:
+                return PlayResult(
+                    reply="当前没有正在播放的歌曲。",
+                    playback=self.snapshot(state),
+                )
+            track = state.queue[state.queue_index]
             return PlayResult(
-                reply="当前没有正在播放的歌曲。",
+                reply=f"正在播放：{self._track_label(track)}（{self._status_label(state.status)}）",
                 playback=self.snapshot(state),
             )
-        track = state.queue[state.queue_index]
-        return PlayResult(
-            reply=f"正在播放：{self._track_label(track)}（{self._status_label(state.status)}）",
-            playback=self.snapshot(state),
-        )
 
     async def show_queue(self, session_id: str) -> PlayResult:
-        state, _ = await self._state_for(session_id)
-        if not state.queue:
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            await self._refresh_runtime_status(state)
+            if not state.queue:
+                return PlayResult(
+                    reply="当前播放队列为空。",
+                    playback=self.snapshot(state),
+                )
+            lines: list[str] = []
+            for i, track in enumerate(state.queue):
+                marker = "▶" if i == state.queue_index else " "
+                lines.append(f"{marker} {i + 1}. {self._track_label(track)}")
             return PlayResult(
-                reply="当前播放队列为空。",
+                reply="当前播放队列：\n" + "\n".join(lines),
                 playback=self.snapshot(state),
             )
-        lines: list[str] = []
-        for i, track in enumerate(state.queue):
-            marker = "▶" if i == state.queue_index else " "
-            lines.append(f"{marker} {i + 1}. {self._track_label(track)}")
-        return PlayResult(
-            reply="当前播放队列：\n" + "\n".join(lines),
-            playback=self.snapshot(state),
-        )
 
     async def snapshot_dto(self, session_id: str) -> PlaybackStateDTO:
-        state, _ = await self._state_for(session_id)
-        return self.snapshot(state)
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            await self._refresh_runtime_status(state)
+            return self.snapshot(state)
 
     # ----------------------------------------------------------------- helpers
 
