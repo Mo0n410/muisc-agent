@@ -1,0 +1,266 @@
+"""Unit tests for the Gemini adapter.
+
+We never reach a real network here: ``client.aio.models.generate_content`` is
+patched with ``AsyncMock`` so we can assert that it is *awaited* exactly once
+and that the response is properly returned. These tests run without an API
+key and without ``asyncio.to_thread`` leaving a coroutine dangling.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from app.llm.base import LLMError
+from app.llm.gemini import GeminiChatLLM
+
+
+def _make_response(text: str | None = None) -> MagicMock:
+    response = MagicMock()
+    response.text = text
+    if text is None:
+        # Force the fallback path that walks response.candidates[0].content.parts
+        part = MagicMock()
+        part.text = ""
+        response.candidates = [MagicMock()]
+        response.candidates[0].content.parts = [part]
+    else:
+        response.candidates = None
+    return response
+
+
+def _wire_client(llm: GeminiChatLLM, *, response: Any = None, side_effect: Any = None) -> AsyncMock:
+    """Install a fake client whose ``aio.models.generate_content`` is an AsyncMock.
+
+    Returns the AsyncMock so callers can assert on call_count / call_args.
+    """
+    generate = AsyncMock(return_value=response, side_effect=side_effect)
+    aio = MagicMock()
+    aio.models.generate_content = generate
+    client = MagicMock()
+    client.aio = aio
+    llm._client = client  # noqa: SLF001 — direct injection for test isolation
+    return generate
+
+
+# --------------------------------------------------------------------- happy path
+
+
+@pytest.mark.asyncio
+async def test_generate_content_is_awaited_exactly_once() -> None:
+    llm = GeminiChatLLM(api_key="test-key", model="gemini-test")
+    generate = _wire_client(llm, response=_make_response("hello"))
+
+    text = await llm.chat(
+        user_text="hi",
+        history=[],
+        preferences=[],
+    )
+
+    assert text == "hello"
+    assert generate.await_count == 1
+    assert generate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_response_text_is_returned() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    _wire_client(llm, response=_make_response("ok"))
+
+    text = await llm.chat(user_text="hi", history=[], preferences=[])
+    assert text == "ok"
+
+
+# ---------------------------------------------------------------- role mapping
+
+
+@pytest.mark.asyncio
+async def test_assistant_history_is_mapped_to_model() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(
+        user_text="how are you?",
+        history=[
+            {"role": "user", "content": "first user msg"},
+            {"role": "assistant", "content": "first assistant reply"},
+        ],
+        preferences=[],
+    )
+
+    assert generate.await_count == 1
+    kwargs = generate.call_args.kwargs
+    contents = kwargs["contents"]
+    roles = [c["role"] for c in contents]
+    assert "assistant" not in roles, roles
+    assert "model" in roles
+    assert roles.count("user") == 2  # one historical user + the current input
+    # The current user_text must appear once, as the last entry.
+    assert contents[-1]["role"] == "user"
+    assert contents[-1]["parts"][0]["text"] == "how are you?"
+    # The historical assistant reply must survive the mapping.
+    model_entries = [c for c in contents if c["role"] == "model"]
+    assert any(
+        entry["parts"][0]["text"] == "first assistant reply" for entry in model_entries
+    ), contents
+
+
+@pytest.mark.asyncio
+async def test_user_history_stays_user() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(
+        user_text="now",
+        history=[{"role": "user", "content": "earlier"}],
+        preferences=[],
+    )
+
+    contents = generate.call_args.kwargs["contents"]
+    user_texts = [c["parts"][0]["text"] for c in contents if c["role"] == "user"]
+    # The historical user message and the current input must both be present.
+    assert "earlier" in user_texts
+    assert "now" in user_texts
+
+
+@pytest.mark.asyncio
+async def test_model_role_history_is_passthrough() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(
+        user_text="now",
+        history=[
+            {"role": "user", "content": "earlier"},
+            {"role": "model", "content": "earlier reply"},  # already-correct role
+        ],
+        preferences=[],
+    )
+
+    contents = generate.call_args.kwargs["contents"]
+    assert any(
+        c["role"] == "model" and c["parts"][0]["text"] == "earlier reply"
+        for c in contents
+    ), contents
+
+
+# ---------------------------------------------------------------- current input
+
+
+@pytest.mark.asyncio
+async def test_current_user_text_appears_exactly_once() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    history = [
+        {"role": "user", "content": "earlier-1"},
+        {"role": "assistant", "content": "earlier-1 reply"},
+        {"role": "user", "content": "earlier-2"},
+    ]
+    await llm.chat(user_text="CURRENT_INPUT", history=history, preferences=[])
+
+    contents = generate.call_args.kwargs["contents"]
+    occurrences = sum(
+        1 for c in contents if c["parts"][0]["text"] == "CURRENT_INPUT"
+    )
+    assert occurrences == 1, contents
+
+
+# ---------------------------------------------------------------- preferences
+
+
+@pytest.mark.asyncio
+async def test_preferences_are_added_to_contents() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(
+        user_text="hi",
+        history=[],
+        preferences=[
+            {"kind": "artist", "value": "周杰伦", "sentiment": "like"},
+            {"kind": "genre", "value": "摇滚", "sentiment": "dislike"},
+        ],
+    )
+
+    contents = generate.call_args.kwargs["contents"]
+    assert contents[0]["role"] == "user"
+    assert "周杰伦" in contents[0]["parts"][0]["text"]
+    assert "摇滚" in contents[0]["parts"][0]["text"]
+    assert contents[1]["role"] == "model"
+
+
+# ---------------------------------------------------------------- error handling
+
+
+@pytest.mark.asyncio
+async def test_sdk_exception_is_converted_to_llm_error() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    _wire_client(llm, side_effect=RuntimeError("boom"))
+
+    with pytest.raises(LLMError) as exc_info:
+        await llm.chat(user_text="hi", history=[], preferences=[])
+    assert "Gemini 调用失败" in str(exc_info.value)
+    assert "boom" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_empty_response_is_converted_to_llm_error() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    _wire_client(llm, response=_make_response(text=None))
+
+    with pytest.raises(LLMError) as exc_info:
+        await llm.chat(user_text="hi", history=[], preferences=[])
+    assert "空响应" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_empty_string_response_is_converted_to_llm_error() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    _wire_client(llm, response=_make_response(text=""))
+
+    with pytest.raises(LLMError) as exc_info:
+        await llm.chat(user_text="hi", history=[], preferences=[])
+    assert "空响应" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_missing_api_key_raises_llm_error() -> None:
+    llm = GeminiChatLLM(api_key="", model="gemini-test")
+    with pytest.raises(LLMError) as exc_info:
+        await llm.chat(user_text="hi", history=[], preferences=[])
+    assert "GEMINI_API_KEY" in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_missing_model_raises_llm_error() -> None:
+    llm = GeminiChatLLM(api_key="k", model="")
+    with pytest.raises(LLMError) as exc_info:
+        await llm.chat(user_text="hi", history=[], preferences=[])
+    assert "GEMINI_MODEL" in str(exc_info.value)
+
+
+# ---------------------------------------------------------------- async hygiene
+
+
+@pytest.mark.asyncio
+async def test_no_runtime_warning_no_dangling_coroutine(
+    recwarn: pytest.WarningsRecorder,
+) -> None:
+    """Calling chat() must not leave a coroutine unawaited.
+
+    The previous implementation wrapped the async SDK in
+    ``asyncio.to_thread(lambda: client.aio.models.generate_content(...))``,
+    which built a coroutine in a worker thread and never awaited it. We
+    assert here that no RuntimeWarning (e.g. "coroutine was never awaited")
+    is emitted.
+    """
+    llm = GeminiChatLLM(api_key="k", model="m")
+    _wire_client(llm, response=_make_response("ok"))
+    await llm.chat(user_text="hi", history=[], preferences=[])
+    # recwarn is the WarningsRecorder exposed by pytest; pytest will fail
+    # the test if any error-level warning leaked.
+    offending = [w for w in recwarn.list if "never awaited" in str(w.message)]
+    assert not offending, offending

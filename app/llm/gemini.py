@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import asyncio
 import logging
 from typing import Any
 
@@ -19,6 +18,20 @@ SYSTEM_PROMPT = """你是一个简洁、自然的中文音乐助手。
 但不能虚构偏好，也不能声称知道用户未提供的个人信息。
 
 如果用户的问题与音乐无关，也可以正常简短回答。"""
+
+
+# Map our project-side role names to the Gemini API role names. The project
+# stores messages as "user" / "assistant"; Gemini expects "user" / "model".
+_ROLE_MAP: dict[str, str] = {
+    "user": "user",
+    "assistant": "model",
+    "model": "model",  # already-correct history is passed through unchanged
+}
+
+
+def _normalize_role(role: str) -> str | None:
+    """Translate a project role to a Gemini role. Returns None when unsupported."""
+    return _ROLE_MAP.get(role)
 
 
 class GeminiChatLLM(ChatLLM):
@@ -61,37 +74,52 @@ class GeminiChatLLM(ChatLLM):
             lines = []
             for p in preferences:
                 sentiment = "喜欢" if p.get("sentiment") == "like" else "不喜欢"
-                lines.append(f"- {sentiment} {p.get('value', '')}（{p.get('kind', 'general')}）")
+                lines.append(
+                    f"- {sentiment} {p.get('value', '')}（{p.get('kind', 'general')}）"
+                )
             contents.append(
                 {
                     "role": "user",
-                    "parts": [{"text": "用户已保存的音乐偏好：\n" + "\n".join(lines)}],
+                    "parts": [
+                        {"text": "用户已保存的音乐偏好：\n" + "\n".join(lines)}
+                    ],
                 }
             )
-            contents.append({"role": "model", "parts": [{"text": "好的，我已了解这些偏好。"}]})
+            contents.append(
+                {"role": "model", "parts": [{"text": "好的，我已了解这些偏好。"}]}
+            )
+
+        # Translate the project-side history into Gemini roles. We do not
+        # silently drop "assistant" messages: every recognised role becomes a
+        # Gemini "user" or "model" entry, in original order.
         for msg in history:
-            role = msg.get("role")
+            raw_role = msg.get("role") or ""
             text = msg.get("content", "")
-            if role not in ("user", "model"):
+            gemini_role = _normalize_role(raw_role)
+            if gemini_role is None:
                 continue
-            contents.append({"role": role, "parts": [{"text": text}]})
+            contents.append({"role": gemini_role, "parts": [{"text": text}]})
+
+        # The current user input is appended exactly once, after history.
         contents.append({"role": "user", "parts": [{"text": user_text}]})
 
-        config = {
+        config: dict[str, Any] = {
             "system_instruction": SYSTEM_PROMPT,
             "temperature": 0.6,
             "max_output_tokens": 512,
         }
 
-        def _call() -> Any:
-            return client.aio.models.generate_content(
+        # The google-genai SDK exposes the real call as `client.aio.models
+        # .generate_content(...)` which returns a coroutine. We must await it
+        # directly on the running event loop — wrapping it in
+        # `asyncio.to_thread` would create the coroutine in a worker thread
+        # and never actually run it.
+        try:
+            response = await client.aio.models.generate_content(
                 model=self._model,
                 contents=contents,
                 config=config,
             )
-
-        try:
-            response = await asyncio.to_thread(lambda: _call())
         except Exception as exc:  # noqa: BLE001
             raise LLMError(f"Gemini 调用失败: {exc}") from exc
 
