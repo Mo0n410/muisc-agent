@@ -201,6 +201,42 @@ python -m app.voice_cli --once --duration 4 --device 1
 
 CLI 仅输出识别文字，**不执行任何音乐动作**。未检测到语音时退出码 2。
 
+### 助手模式（阶段二第二批）
+
+```bash
+python -m app.voice_cli --assistant
+```
+
+`--once` 与 `--assistant` 互斥，必选其一；缺失或同时给两个都被 argparse 拒绝。
+
+助手模式是 push-to-talk 循环：
+
+- 按回车录制一次语音；
+- `voice_cli` 把识别文字规范化（去首尾空白、剥离句末 `。！？.!?` 标点 run，保留 `A.I.` 这类内部缩写的 `.`）后送进 `ApplicationRuntime.orchestrator`；
+- 播放指令的歌曲**不会**在当轮之后立刻关掉 —— `Runtime` 和 MPV 一直活到 `/quit` 或 `Ctrl+C`；
+- 单轮 `NoSpeechDetected` / `VoiceASRFailure` / `VoiceError` / `Orchestrator` 异常只打印一行提示，循环继续；
+- `Runtime` 启动失败（`build_application_runtime` 抛错）才返回 `EXIT_STARTUP_ERROR = 7`。
+
+CLI 命令：
+
+| 命令 | 行为 |
+|------|------|
+| 按回车 | 录制一次 |
+| `/help` | 显示帮助 |
+| `/state` | 调用 `orchestrator.playback` 并打印 |
+| `/new` | 切换 session_id，长期偏好按 user_id 共享 |
+| `/quit` | 退出，调用 `runtime.close()` |
+
+退出码：
+
+- `0` 正常；
+- `2` `--once` 无语音；
+- `3` 配置错误；
+- `4` 缺少依赖；
+- `5` 设备错误；
+- `6` 运行时错误；
+- `7` `Runtime` 启动失败。
+
 ### 说明
 
 - 蓝牙麦克风直接 16 kHz 质量差；当前固定 24 kHz 采集后软件重采样到 16 kHz。

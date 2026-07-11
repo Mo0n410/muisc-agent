@@ -1,13 +1,14 @@
-"""Voice diagnostic CLI.
+"""Voice CLI: diagnostic mode (``--once``) and assistant mode (``--assistant``).
 
-This batch covers a single-shot microphone capture → VAD → ASR
-diagnostic. It does NOT touch the orchestrator, the music service,
-the player, or any text-side persistence.
+Diagnostic mode (``--once``) is a one-shot capture that prints the
+transcript and exits without touching the orchestrator.
 
-Usage::
-
-    python -m app.voice_cli --once
-    python -m app.voice_cli --once --duration 4 --device 1
+Assistant mode (``--assistant``) wires the same voice pipeline into
+:data:`ApplicationRuntime.orchestrator` and runs a push-to-talk loop.
+Each Enter press triggers a single recording; the recognised text is
+forwarded to the orchestrator and the assistant's reply is printed.
+Runtime and MPV stay alive across turns so a play command keeps
+playing after the loop iteration.
 
 The CLI is intentionally tolerant of missing optional dependencies:
 the heavy voice extras (``numpy`` / ``sounddevice`` / ``scipy`` /
@@ -22,17 +23,40 @@ from __future__ import annotations
 import argparse
 import asyncio
 import logging
+import re
+import uuid
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING
 
+from app.cli_format import format_playback_state
 from app.config import Settings, get_settings
 from app.voice import (
     NoSpeechDetected,
+    VoiceASRFailure,
     VoiceError,
 )
 
-# Heavy adapters and the pipeline are deliberately NOT imported at
-# module load time — see _build_pipeline below. The bare exception
-# classes we need are light-weight and live in app.voice.errors,
-# which only depends on stdlib.
+# ``VoicePipeline`` is deliberately NOT imported at module level: we
+# import it inside ``_build_pipeline`` so the test fixture's monkeypatch
+# of ``sys.modules['app.voice.pipeline']`` is honoured. The
+# ``TYPE_CHECKING`` import below is only seen by type checkers and
+# keeps IDEs / mypy happy without triggering a real import at
+# runtime.
+if TYPE_CHECKING:
+    from app.voice.pipeline import VoicePipeline
+
+# ``app.runtime`` is a lightweight module: it pulls in only
+# ``app.builders`` / ``app.db`` / ``app.music.*`` / ``app.llm`` /
+# ``app.orchestrator``, none of which import ``app.voice`` or the
+# optional ``[voice]`` extra. Importing ``build_application_runtime``
+# at the top of this module therefore keeps the phase-1 environment
+# importable (``python -c "import app.voice_cli"`` works without
+# numpy / sounddevice / FunASR) while letting tests monkeypatch
+# ``app.voice_cli.build_application_runtime`` directly.
+from app.runtime import build_application_runtime
+
+logger = logging.getLogger(__name__)
+
 
 EXIT_OK = 0
 EXIT_NO_SPEECH = 2
@@ -40,6 +64,7 @@ EXIT_CONFIG = 3
 EXIT_DEPENDENCY = 4
 EXIT_DEVICE = 5
 EXIT_RUNTIME = 6
+EXIT_STARTUP_ERROR = 7
 
 
 # Visible delay between "准备录音" and the actual capture start.
@@ -47,15 +72,40 @@ EXIT_RUNTIME = 6
 PRE_RECORD_DELAY_SECONDS: float = 2.0
 
 
+# Trailing punctuation we are happy to strip from a recognised
+# transcript. The regex is anchored at end-of-string and matches
+# one or more punctuation tokens, but only when the run is
+# **not** preceded by an ASCII letter or digit. That keeps internal
+# abbreviations like ``"A.I."`` intact (``I.`` is preceded by the
+# ASCII letter ``I``) while still cleaning up end-of-utterance
+# clusters such as ``"Hello, world!"``, ``"暂停！"`` (CJK character
+# before the ``！`` is non-ASCII-letter) and ``"你好？？"``.
+_CN_PUNCT_RUN = re.compile(r"[。！？]+\s*$")
+_ASCII_DOTS_RUN = re.compile(r"\.{2,}\s*$")
+_ASCII_DOT_END = re.compile(r"(?<![A-Za-z0-9])\.\s*$")
+
+
+# ---------------------------------------------------------------- CLI parsing
+
+
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.voice_cli",
-        description="Phase 2 voice diagnostic — one-shot capture + ASR.",
+        description=(
+            "Phase 2 voice CLI. Choose one of two modes: "
+            "``--once`` (single-shot capture) or ``--assistant`` "
+            "(push-to-talk that drives the ApplicationRuntime orchestrator)."
+        ),
     )
-    parser.add_argument(
-        "--once", action="store_true", required=True,
-        help="Capture one utterance and exit (the only "
-             "mode supported in this batch).",
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument(
+        "--once", action="store_true",
+        help="Capture one utterance, print the transcript, exit.",
+    )
+    mode.add_argument(
+        "--assistant", action="store_true",
+        help="Push-to-talk loop that forwards each transcript to the "
+             "ApplicationRuntime.orchestrator.",
     )
     parser.add_argument(
         "--duration", type=float, default=None,
@@ -66,12 +116,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Override VOICE_INPUT_DEVICE (PortAudio device index).",
     )
     parser.add_argument(
-        "--user-id", default=None,
-        help="Reserved for a later batch; ignored here.",
+        "--user-id", default="default-user",
+        help="Long-term preferences are keyed on this id (default-user).",
     )
     parser.add_argument(
         "--session-id", default=None,
-        help="Reserved for a later batch; ignored here.",
+        help="Short-term conversation session id (default: random).",
     )
     return parser
 
@@ -90,20 +140,13 @@ def _resolve_settings(args: argparse.Namespace, settings: Settings) -> Settings:
     return settings.model_copy(update=overrides)
 
 
-def _build_pipeline(settings: Settings):
-    """Construct the four voice adapters inside a guarded import.
+# ---------------------------------------------------------------- builder
 
-    All heavy deps (numpy / sounddevice / scipy / funasr / torch)
-    are pulled in here. Any ``ImportError`` is converted into a
-    typed :class:`VoiceDependencyError` so ``main`` can return
-    ``EXIT_DEPENDENCY`` with a friendly install hint.
-    """
-    # Imports happen *inside* the function so the CLI module can be
-    # imported and ``main()`` can run in environments that lack the
-    # ``[voice]`` extra.
+
+def _build_pipeline(settings: Settings) -> VoicePipeline:
+    """Construct the four voice adapters inside a guarded import."""
     try:
         from app.voice.asr import SenseVoiceRecognizer
-        from app.voice.pipeline import VoicePipeline
         from app.voice.recorder import SoundDeviceRecorder
         from app.voice.vad import FunASRVAD
     except ImportError as exc:
@@ -131,7 +174,13 @@ def _build_pipeline(settings: Settings):
         language=settings.voice_language,
         disable_update=True,
     )
-    pipeline = VoicePipeline(
+    # ``from app.voice.pipeline import VoicePipeline`` is performed
+    # inside this function so test fixtures that patch
+    # ``sys.modules['app.voice.pipeline']`` see the fake and not the
+    # real class loaded at module import time.
+    from app.voice.pipeline import VoicePipeline
+
+    return VoicePipeline(
         recorder=recorder,
         vad=vad,
         recognizer=recognizer,
@@ -139,15 +188,10 @@ def _build_pipeline(settings: Settings):
         asr_sample_rate=settings.voice_asr_sample_rate,
         vad_padding_ms=settings.voice_vad_padding_ms,
     )
-    return pipeline
 
 
 def _format_error(exc: VoiceError) -> tuple[str, int]:
-    # ``_format_error`` keeps the same exit-code matrix as before but
-    # imports the heavy-error classes lazily so a missing dep in
-    # ``_build_pipeline`` doesn't also break this helper.
     from app.voice import (
-        VoiceASRFailure,
         VoiceDependencyError,
         VoiceDeviceError,
         VoiceRecordingError,
@@ -172,6 +216,48 @@ def _format_error(exc: VoiceError) -> tuple[str, int]:
     if isinstance(exc, VoiceASRFailure):
         return (f"ASR 失败：{exc}", EXIT_RUNTIME)
     return (str(exc), EXIT_RUNTIME)
+
+
+# ---------------------------------------------------------------- transcript
+
+
+def _normalize_transcript(text: str) -> str:
+    """Lightly clean a transcript before handing it to the orchestrator.
+
+    Rules (applied in order; each step only touches the very end of
+    the string):
+
+    1. ``str.strip()`` removes surrounding whitespace.
+    2. A trailing run of Chinese / full-width punctuation
+       (``。！？``) is stripped.
+    3. A trailing run of two or more ASCII dots (``..`` / ``...``) is
+       stripped — SenseVoice's trailing-dot artefact.
+    4. A single trailing ASCII dot is stripped only when the
+       previous character is **not** an ASCII letter or digit. This
+       protects abbreviations like ``"A.I."`` while still cleaning up
+       stray Chinese sentences such as ``"你好."``.
+
+    Internal punctuation is never touched. ``"歌曲！Live？"`` keeps
+    its internal ``！``; only the trailing ``？`` is stripped.
+    """
+    if not isinstance(text, str):
+        return ""
+    cleaned = text.strip()
+    # Strip the CJK end-of-sentence punctuation run (1+ chars).
+    cleaned = _CN_PUNCT_RUN.sub("", cleaned)
+    # Strip ``...`` (2+ ASCII dots).
+    cleaned = _ASCII_DOTS_RUN.sub("", cleaned)
+    # Strip a single ASCII dot only if the previous char is not an
+    # ASCII letter / digit.
+    cleaned = _ASCII_DOT_END.sub("", cleaned)
+    # Strip trailing ASCII ``!`` / ``?`` (always — these are unambiguous
+    # sentence-ending markers; they have no internal-abbreviation
+    # semantics the way ``.`` does).
+    cleaned = re.sub(r"[!?]+\s*$", "", cleaned)
+    return cleaned
+
+
+# ---------------------------------------------------------------- --once
 
 
 async def _run_once(settings: Settings) -> int:
@@ -206,17 +292,186 @@ async def _run_once(settings: Settings) -> int:
     return EXIT_OK
 
 
+# ---------------------------------------------------------------- --assistant
+
+
+async def _run_assistant(
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+    input_reader: Callable[[], Awaitable[str]] | None = None,
+) -> int:
+    """Push-to-talk loop that drives the orchestrator.
+
+    The pipeline and the runtime are both built exactly once and stay
+    alive for the lifetime of the loop. Single-turn failures (VAD
+    miss, ASR error, orchestrator exception) print a friendly line and
+    continue; the loop only terminates on ``/quit`` or ``Ctrl+C``.
+    """
+    try:
+        pipeline = _build_pipeline(settings)
+    except VoiceError as exc:
+        message, code = _format_error(exc)
+        print(message)
+        return code
+
+    # The runtime builder is bound at module import time so tests can
+    # ``monkeypatch.setattr(vc_mod, "build_application_runtime",
+    # fake_builder)`` and we will pick the fake up here.
+    #
+    # NB: ``VoicePipeline`` does not own any long-lived resources at
+    # this stage — ``SoundDeviceRecorder.record`` opens the mic per
+    # call and ``FunASRVAD`` / ``SenseVoiceRecognizer`` hold no
+    # background streams. We therefore do not call any ``pipeline.close``
+    # here; if a future batch switches to a persistent microphone
+    # stream or a streaming ASR, that batch should add a real
+    # ``async def close(self)`` to the pipeline and call it here.
+    try:
+        runtime = await build_application_runtime(settings)
+    except Exception as exc:  # noqa: BLE001
+        # ``build_application_runtime`` is responsible for cleaning up
+        # any partially-constructed Provider / Player; the partial
+        # voice-pipeline state is not owned by the ApplicationRuntime
+        # and does not need explicit cleanup.
+        print(f"语音助手启动失败：{exc}")
+        return EXIT_STARTUP_ERROR
+
+    print("语音音乐助手已启动")
+    print(f"user_id = {user_id}")
+    print(f"session_id = {session_id}")
+    print("按回车开始录音，输入 /help 查看命令。")
+
+    reader = (
+        input_reader
+        if input_reader is not None
+        else await _default_input_reader()
+    )
+
+    try:
+        while True:
+            try:
+                line = await reader()
+            except EOFError:
+                break
+            except asyncio.CancelledError:
+                raise
+            text = (line or "").strip()
+            if not text:
+                # Bare Enter: record one utterance.
+                await _assistant_turn(
+                    pipeline, runtime, settings, user_id, session_id
+                )
+                continue
+            if text in ("/help", "?", "？"):
+                print(_ASSISTANT_HELP)
+                continue
+            if text == "/state":
+                try:
+                    playback = await runtime.orchestrator.playback(session_id)
+                    print(format_playback_state(playback))
+                except Exception as exc:  # noqa: BLE001
+                    print(f"助手> 抱歉，处理 /state 时出错：{exc}")
+                continue
+            if text == "/new":
+                session_id = f"s-{uuid.uuid4().hex[:8]}"
+                print(f"已切换到新 session: {session_id}")
+                continue
+            if text == "/quit":
+                break
+            # Anything else typed on the prompt is a "skip this turn"
+            # instruction: useful when the user pressed Enter by
+            # mistake.
+    finally:
+        await runtime.close()
+
+    print("\n再见。")
+    return EXIT_OK
+
+
+_ASSISTANT_HELP = """命令：
+  按回车      录制一次语音并交给助手
+  /help       显示此帮助
+  /state      显示当前播放状态
+  /new        创建新 session（保留 user_id 长期偏好）
+  /quit       退出程序"""
+
+
+async def _default_input_reader() -> Callable[[], Awaitable[str]]:
+    """Return an async ``input()`` reader bound to the running loop.
+
+    ``input()`` is blocking; we offload it to the default executor so
+    the event loop stays responsive (the same pattern used by the
+    text CLI).
+    """
+    loop = asyncio.get_running_loop()
+
+    def _blocking() -> str:
+        try:
+            return input("你> ")
+        except StopIteration:
+            return "/quit"
+
+    async def _read() -> str:
+        return await loop.run_in_executor(None, _blocking)
+
+    return _read
+
+
+async def _assistant_turn(
+    pipeline: VoicePipeline,
+    runtime,
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+) -> None:
+    """One push-to-talk iteration. Always returns normally; per-turn
+    errors are turned into a printed line.
+    """
+    print(f"{PRE_RECORD_DELAY_SECONDS:g} 秒后开始录音……")
+    await asyncio.sleep(PRE_RECORD_DELAY_SECONDS)
+    print("请开始说话")
+
+    try:
+        result = await pipeline.capture_and_transcribe(settings.voice_record_seconds)
+    except NoSpeechDetected:
+        print("没有检测到语音。")
+        return
+    except VoiceError as exc:
+        message, _code = _format_error(exc)
+        print(message)
+        return
+    except Exception as exc:  # noqa: BLE001
+        # The voice pipeline is the part that can fail in exotic ways
+        # we don't classify (e.g. soundfile write failure). Stay in
+        # the loop, but don't dump a traceback to the user.
+        print(f"语音链路异常：{exc}")
+        return
+
+    print(f"识别结果：{result.text}")
+    normalized = _normalize_transcript(result.text)
+    if not normalized:
+        print("没有识别到有效文字。")
+        return
+
+    try:
+        response = await runtime.orchestrator.handle(
+            user_id, session_id, normalized
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"助手> 抱歉，处理请求时出错：{exc}")
+        return
+
+    print(f"助手> {response.reply}")
+
+
+# ---------------------------------------------------------------- main
+
+
 def main(argv: list[str] | None = None) -> int:
-    # The CLI writes only to stdout under normal operation. Stderr is
-    # intentionally untouched so the user only ever sees the friendly
-    # Chinese prompts we ``print()``. ``logging.lastResort`` is the
-    # implicit handler Python installs when no configuration is in
-    # place; it sends WARNING+ to stderr. To make sure even an
-    # unhandled exception produces zero stderr noise we never call
-    # ``logger.error`` / ``logger.exception`` here — the catch-all
-    # log below is DEBUG, which is OFF by default and only surfaces
-    # when the operator explicitly configures DEBUG-level logging. The
-    # user-visible message is always the next ``print()`` line.
+    # See the catch-all at the bottom — we only ever log at DEBUG,
+    # never use ``logger.exception``, and only ``print()`` the user
+    # message. ``logging.lastResort`` is the implicit handler that
+    # sends WARNING+ to stderr; DEBUG is silent by default.
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -228,22 +483,34 @@ def main(argv: list[str] | None = None) -> int:
         print(f"配置错误：{exc}")
         return EXIT_CONFIG
 
-    try:
-        return asyncio.run(_run_once(settings))
-    except KeyboardInterrupt:
-        print("\n已取消。")
-        return EXIT_OK
-    except Exception as exc:  # noqa: BLE001
-        # Catch-all. DEBUG-only, no exc_info, no traceback. Operators
-        # who want diagnostics should set ``LOGURU_LEVEL=DEBUG`` /
-        # ``logging.basicConfig(level=DEBUG)`` themselves; the default
-        # run never reaches stderr through this branch.
-        logging.getLogger(__name__).debug(
-            "voice_cli unexpected error: %s", exc
-        )
-        print(f"语音链路异常：{exc}")
-        return EXIT_RUNTIME
+    if args.once:
+        try:
+            return asyncio.run(_run_once(settings))
+        except KeyboardInterrupt:
+            print("\n已取消。")
+            return EXIT_OK
+        except Exception as exc:  # noqa: BLE001
+            # DEBUG-only, no exc_info. The user-visible line is the
+            # only output the operator should see on the CLI.
+            logger.debug("voice_cli unexpected error: %s", exc)
+            print(f"语音链路异常：{exc}")
+            return EXIT_RUNTIME
+    if args.assistant:
+        user_id = args.user_id or "default-user"
+        session_id = args.session_id or f"s-{uuid.uuid4().hex[:8]}"
+        try:
+            return asyncio.run(
+                _run_assistant(settings, user_id, session_id)
+            )
+        except KeyboardInterrupt:
+            print("\n已取消。")
+            return EXIT_OK
+
+    # argparse ``required=True`` group means we never reach here, but
+    # keep a defensive fallback.
+    return EXIT_CONFIG
 
 
 if __name__ == "__main__":  # pragma: no cover
+
     raise SystemExit(main())

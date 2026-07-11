@@ -6,6 +6,7 @@ import signal
 import sys
 import uuid
 
+from app.cli_format import format_playback_state
 from app.music.player import PlayerError
 from app.runtime import ApplicationRuntime, build_application_runtime
 
@@ -25,18 +26,11 @@ HELP_TEXT = """可用命令：
 
 
 def _format_state(playback) -> str:
-    if playback is None:
-        return "当前播放状态未知。"
-    track = playback.current_track
-    if track is None:
-        return f"当前没有正在播放的歌曲（音量 {playback.volume}）。"
-    artists = ", ".join(track.artists) if track.artists else "未知歌手"
-    return (
-        f"状态：{playback.status}\n"
-        f"当前：{track.name} - {artists}\n"
-        f"队列：{len(playback.queue)} 首，当前序号 {playback.queue_index + 1 if playback.queue_index is not None else '-'}"
-        f"\n音量：{playback.volume}"
-    )
+    """Local thin wrapper kept for backwards compatibility; the real
+    implementation lives in :mod:`app.cli_format` so the voice CLI can
+    share it without importing any voice adapters.
+    """
+    return format_playback_state(playback)
 
 
 async def _build_runtime_or_exit() -> tuple[int, ApplicationRuntime | None]:
