@@ -166,3 +166,45 @@ scripts/smoke_test.py
 - Phase 1 不实现登录，所有音乐元数据来自上游公开接口，无登录权限的内容将拿不到 URL。
 - mpv 通过 JSON IPC 控制；播放失败不会拖垮 API 进程，但当前播放的曲目状态仅在内存中，重启后丢失。
 - 偏好只保存用户明确表达的内容（"我喜欢 X" / "我不喜欢 X"），不会自动推断。
+
+## 阶段二语音诊断链路
+
+阶段二第一批只实现麦克风 → 重采样 → VAD → SenseVoice 文字识别，不接 Orchestrator、不播放音乐、不调用 Gemini、不做 TTS。
+
+### 安装
+
+```bash
+brew install portaudio ffmpeg
+source ~/venvs/music-agent-phase2/bin/activate
+pip install -e ".[dev,voice]"
+```
+
+### 配置示例
+
+```env
+VOICE_INPUT_DEVICE=1
+VOICE_CAPTURE_SAMPLE_RATE=24000
+VOICE_ASR_SAMPLE_RATE=16000
+VOICE_ASR_DEVICE=cpu
+VOICE_VAD_MODEL=fsmn-vad
+VOICE_ASR_MODEL=iic/SenseVoiceSmall
+VOICE_LANGUAGE=zh
+VOICE_VAD_PADDING_MS=200
+```
+
+### 诊断命令
+
+```bash
+python -m app.voice_cli --once
+python -m app.voice_cli --once --duration 4 --device 1
+```
+
+CLI 仅输出识别文字，**不执行任何音乐动作**。未检测到语音时退出码 2。
+
+### 说明
+
+- 蓝牙麦克风直接 16 kHz 质量差；当前固定 24 kHz 采集后软件重采样到 16 kHz。
+- SenseVoiceSmall 在当前机器 CPU 推理约 0.4 秒/短句。
+- MPS 虽可运行 FunASR 但实测更慢，默认 CPU。
+- 用户录音通过 `tempfile.TemporaryDirectory` 暂存，完成后自动删除；不在仓库或 `data/` 下落地。
+- 本批 `voice_cli` 不实现 TTS、KWS、AEC、流式监听、音乐 ducking 或自动下一首。

@@ -23,6 +23,19 @@ dev = [
     "respx",
     "ruff",
 ]
+# Phase 2: microphone capture + FSMN-VAD + SenseVoiceSmall transcription.
+# These are heavy and must NOT be required for Phase 1. Install with:
+#   pip install -e ".[dev,voice]"
+voice = [
+    "numpy>=2,<3",
+    "sounddevice==0.5.5",
+    "soundfile==0.14.0",
+    "scipy>=1.17,<2",
+    "torch==2.11.0",
+    "torchaudio==2.11.0",
+    "funasr==1.3.14",
+    "modelscope==1.38.1",
+]
 
 [tool.setuptools.packages.find]
 where = ["."]
