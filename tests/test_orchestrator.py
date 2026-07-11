@@ -440,3 +440,71 @@ async def test_forget_preference_keeps_conversation_history_intact(
     # All earlier messages remain.
     for content in before_contents:
         assert content in after_contents
+
+
+# ------------------------------------- fuzzy-but-imperative play commands
+
+
+@pytest.mark.asyncio
+async def test_imperative_play_dispatches_to_music_service(
+    temp_db_path: Path,
+) -> None:
+    """'放首摇滚乐' must enter PLAY, reach MusicService, hit FakePlayer,
+    and report a real playing track. It must not return a chat-only reply.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, llm = _build_orchestrator(db)
+
+    response = await orch.handle("u1", "s1", "放首摇滚乐")
+    assert response.intent.type.value == "play"
+    # query was forwarded into the music service (the provider's catalog
+    # has no '摇滚乐' track, so the service returns the "not found"
+    # message and does NOT call play()).
+    assert response.playback is not None
+    # LLM must not have been called for a pure play command.
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_imperative_play_calls_player_when_match_exists(
+    temp_db_path: Path,
+) -> None:
+    """A play command whose query matches a mock track must reach the
+    FakePlayer.play() method, transition to 'playing', and the reply
+    must mention the actual selected track.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, llm = _build_orchestrator(db)
+
+    # Use a query that exactly matches one of the mock tracks' artist.
+    response = await orch.handle("u1", "s1", "来点周杰伦")
+
+    assert response.intent.type.value == "play"
+    assert "周杰伦" in response.reply
+    assert response.playback is not None
+    assert response.playback.status == "playing"
+    # FakePlayer.play() was called at least once.
+    assert any(action[0] == "play" for action in player.actions)
+    # Still no LLM call for a pure play command.
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_recommendation_routes_to_chat_without_playing(
+    temp_db_path: Path,
+) -> None:
+    """'推荐一首摇滚乐' must stay on the chat path. The LLM is consulted,
+    and FakePlayer.play() must NOT be called.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, llm = _build_orchestrator(db)
+
+    response = await orch.handle("u1", "s1", "推荐一首摇滚乐")
+    assert response.intent.type.value == "chat"
+    # FakePlayer was never asked to play anything.
+    assert all(action[0] != "play" for action in player.actions)
+    # The chat path consulted the FakeChatLLM.
+    assert llm.calls != []

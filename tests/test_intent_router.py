@@ -387,3 +387,294 @@ def test_forget_takes_priority_over_remember(router: IntentRouter) -> None:
     intent = router.route("忘记我喜欢周杰伦")
     assert intent.type == IntentType.FORGET_PREFERENCE
     assert intent.preference_value == "周杰伦"
+
+
+# ----------------------------------------------- fuzzy-but-imperative play commands
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        ("播放一首摇滚乐", "摇滚乐"),
+        ("放首摇滚乐", "摇滚乐"),
+        ("放一首轻音乐", "轻音乐"),
+        ("放点爵士", "爵士"),
+        ("来首轻音乐", "轻音乐"),
+        ("来一首民谣", "民谣"),
+        ("来点爵士", "爵士"),
+        ("给我放首民谣", "民谣"),
+        ("给我放一首摇滚乐", "摇滚乐"),
+        ("帮我放首轻音乐", "轻音乐"),
+        ("播放周杰伦的晴天", "周杰伦的晴天"),
+    ],
+)
+def test_play_imperative_with_query(
+    router: IntentRouter, text: str, expected_query: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query, (text, intent)
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_index",
+    [
+        ("播放第一首", 0),
+        ("播放第1首", 0),
+        ("放第二首", 1),
+        ("来第三首", 2),
+    ],
+)
+def test_play_with_ordinal(
+    router: IntentRouter, text: str, expected_index: int
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.index == expected_index, (text, intent)
+    assert intent.query is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        ("播放一生所爱", "一生所爱"),
+        ("播放一点点", "一点点"),
+        ("播放第一滴泪", "第一滴泪"),
+    ],
+)
+def test_play_does_not_strip_real_song_names(
+    router: IntentRouter, text: str, expected_query: str
+) -> None:
+    """Quantifier stripping must be word-boundary aware. A song name like
+    "一生所爱" / "一点点" / "第一滴泪" must not lose its first character.
+    """
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query, (text, intent)
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "推荐一首摇滚乐",
+        "给我推荐一首摇滚乐",
+        "推荐点轻音乐",
+        "有什么爵士乐推荐",
+        "推荐一首丁世光的歌",
+    ],
+)
+def test_recommendation_routes_to_chat(router: IntentRouter, text: str) -> None:
+    """Recommendation sentences do NOT include a play command — they stay
+    on the chat path so the LLM (or a future recommender) can answer.
+    """
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT, (text, intent)
+    assert intent.query is None
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "播放",
+        "放一首",
+        "来点",
+        "给我放首",
+        "帮我放",
+    ],
+)
+def test_play_without_query_yields_none(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query is None
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        ("播放 一首轻音乐", "轻音乐"),
+        ("给我放 一首民谣", "民谣"),
+        ("来 点爵士", "爵士"),
+    ],
+)
+def test_play_tolerates_bridge_whitespace(
+    router: IntentRouter, text: str, expected_query: str
+) -> None:
+    """A single bridge space between the prefix and the query (or
+    between the quantifier and the query) is tolerated. Whitespace
+    *inside* the prefix itself ("播 放" / "给 我 放") is NOT — see
+    test_false_positive_command_words for the failure cases.
+    """
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query, (text, intent)
+    assert intent.index is None
+
+
+# ----------------------------------------------------------- false-positive guards
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # Sentences that contain "第二首" but have NO play prefix must
+        # NOT trigger a PLAY intent. (They can route to CHAT or to
+        # another non-PLAY intent, but never to PLAY.)
+        "第二首是谁唱的",
+        "你推荐第二首吧",
+        "我觉得第二首更好",
+        "第三首叫什么",
+        "有什么第二首的说法",
+        "播放列表里的第二首",
+    ],
+)
+def test_ordinal_alone_does_not_play(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type != IntentType.PLAY, (text, intent)
+    assert intent.index is None
+    assert intent.query is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # "来" is only a play command when followed by an ordinal or a
+        # quantifier; ordinary words beginning with "来" must stay CHAT.
+        "来不及",
+        "来生缘",
+        "来自哪里",
+        "来日方长",
+        "来看看",
+        "来一杯咖啡",
+        "来周杰伦",
+    ],
+)
+def test_lai_false_positives_stay_chat(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT, (text, intent)
+    assert intent.query is None
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        # "放" is only a play command when followed by an ordinal, a
+        # quantifier, or a bridge space. Bare "放 + ordinary word"
+        # must NOT trigger PLAY (it would false-positive on 放心, 放假,
+        # 放弃, 放大, 放学, …).
+        "放学了吗",
+        "放心吧",
+        "放假去哪",
+        "放弃这个想法",
+        "放大一点",
+    ],
+)
+def test_fang_false_positives_stay_chat(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT, (text, intent)
+    assert intent.query is None
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        # Bridge space is the only allowed connector when there is no
+        # quantifier. "放晴天" alone is deliberately rejected to keep
+        # words like 放心/放假 safe.
+        ("放 晴天", "晴天"),
+        ("给我放晴天", "晴天"),
+        ("帮我放晴天", "晴天"),
+    ],
+)
+def test_fang_with_bridge_space_plays(router: IntentRouter, text: str, expected_query: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query, (text, intent)
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        ("给我放 晴天", "晴天"),
+        ("帮我放 一首民谣", "民谣"),
+        ("播放 一首轻音乐", "轻音乐"),
+    ],
+)
+def test_strong_prefix_with_bridge_space(router: IntentRouter, text: str, expected_query: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query, (text, intent)
+    assert intent.index is None
+
+
+# ------------------------------------------------ ordinal + interrogative tail
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "播放第二首是谁唱的",
+        "播放第三首叫什么",
+        "播放第一首怎么样",
+        "播放第2首好听吗",
+        "播放第二首是什么歌",
+        "播放第二首谁唱的",
+        "播放第二首是谁唱的？",
+        "播放第三首叫什么!",
+    ],
+)
+def test_ordinal_with_question_tail_stays_chat(
+    router: IntentRouter, text: str
+) -> None:
+    """A 'play … ordinal + question' sentence is a question, not a play
+    command. The router must not silently enter PLAY even though the
+    sentence begins with the strong prefix.
+    """
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT, (text, intent)
+    assert intent.index is None
+    assert intent.query is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_query",
+    [
+        ("播放第一滴泪", "第一滴泪"),
+        ("播放第二人生", "第二人生"),
+        ("播放第三人称", "第三人称"),
+    ],
+)
+def test_song_names_with_first_or_second_keep_their_characters(
+    router: IntentRouter, text: str, expected_query: str
+) -> None:
+    """Real song / phrase names that begin with '第一/第二/第三' but are
+    NOT '第N首' must stay as the song query. The ordinal-question guard
+    must not over-match.
+    """
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query, (text, intent)
+    assert intent.index is None
+
+
+@pytest.mark.parametrize(
+    "text,expected_index",
+    [
+        ("播放第二首", 1),
+        ("放第二首", 1),
+        ("来第三首", 2),
+    ],
+)
+def test_ordinal_alone_still_plays(
+    router: IntentRouter, text: str, expected_index: int
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.index == expected_index, (text, intent)
+    assert intent.query is None

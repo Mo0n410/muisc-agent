@@ -17,8 +17,37 @@ _CN_ORDINALS = {
     "十": 10,
 }
 
-# Words that should not collide with a bare "play this track" heuristic.
-_PLAY_COMMAND_PREFIXES = ("播放",)
+# Play commands. Strong prefixes ("播放" / "给我放" / "帮我放")
+# always enter PLAY. The single-character prefixes "放" / "来" only
+# enter PLAY when the remainder is an ordinal, a quantifier, or — for
+# "放" only — a single bridge space plus a query. This keeps "放心" /
+# "放假" / "来不及" / "来日方长" out of PLAY.
+_PLAY_STRONG_PREFIXES = ("播放", "给我放", "帮我放")
+_PLAY_ORDINAL_FULLMATCH = re.compile(
+    r"^第\s*(\d+|[一二三四五六七八九十])\s*首$"
+)
+# Ordinal followed by an interrogative tail — "播放第二首是谁唱的" /
+# "播放第三首叫什么" — must NOT enter PLAY. Whole-sentence match only,
+# so real song names containing "谁" / "什么" stay safe.
+_PLAY_ORDINAL_QUESTION_RE = re.compile(
+    r"^第\s*(\d+|[一二三四五六七八九十])\s*首\s*"
+    r"(?:是谁唱的|谁唱的|叫什么|是什么歌|怎么样|好听吗|好听么)"
+    r"[？?。！!]*$"
+)
+# Quantifier at the start of the remainder. The 2-char variants
+# carry a negative lookahead so real song names like "一点点" / "一点点"
+# are not eaten.
+_PLAY_QUANTIFIER_RE = re.compile(
+    r"^\s*(?:"
+    r"一首(?![\s\u3000]*[首点])"
+    r"|"
+    r"一点(?![\s\u3000]*[首点])"
+    r"|"
+    r"首"
+    r"|"
+    r"点"
+    r")\s*"
+)
 _RESUME_KEYWORDS = ("继续播放", "恢复播放", "继续")
 _PAUSE_KEYWORDS = ("暂停", "停一下")
 _NOW_PLAYING_KEYWORDS = ("现在播放什么", "正在播放什么", "当前歌曲")
@@ -129,6 +158,58 @@ def parse_ordinal(text: str) -> int | None:
         return _CN_ORDINALS[match.group(1)] - 1
 
     return None
+
+
+def _match_play_command(normalized: str) -> Intent | None:
+    """Recognise an imperative "play …" sentence.
+
+    Strong prefixes always enter PLAY; single-character prefixes only
+    do when the remainder is an ordinal, a quantifier, or — for "放"
+    only — a single bridge space plus a query. The ordinal regex is
+    matched against the *remainder*, so "第二首是谁唱的" stays CHAT.
+    """
+    for prefix in sorted(_PLAY_STRONG_PREFIXES, key=len, reverse=True):
+        if normalized.startswith(prefix):
+            return _play_for(normalized, prefix, require_qualifier=False)
+    if normalized.startswith("放"):
+        return _play_for(normalized, "放", require_qualifier=False)
+    if normalized.startswith("来"):
+        return _play_for(normalized, "来", require_qualifier=True)
+    return None
+
+
+def _play_for(
+    normalized: str, prefix: str, *, require_qualifier: bool
+) -> Intent | None:
+    remainder = normalized[len(prefix):]
+    # 0) "第N首 + 询问后缀" must NOT enter PLAY (e.g. "播放第二首是谁唱的").
+    if _PLAY_ORDINAL_QUESTION_RE.match(remainder) is not None:
+        return None
+    # 1) Ordinal as a whole remainder.
+    om = _PLAY_ORDINAL_FULLMATCH.match(remainder)
+    if om is not None:
+        raw = om.group(1)
+        idx = int(raw) - 1 if raw.isdigit() else _CN_ORDINALS[raw] - 1
+        return Intent(type=IntentType.PLAY, query=None, index=idx) if idx >= 0 else None
+    # 2) Quantifier + query (bare quantifier -> query=None).
+    qm = _PLAY_QUANTIFIER_RE.match(remainder)
+    if qm is not None:
+        return Intent(type=IntentType.PLAY, query=remainder[qm.end():] or None, index=None)
+    # 3) Strong prefix: verbatim query. Weak "放": single bridge space
+    #    plus query. Weak "来": no qualifier -> reject.
+    if require_qualifier:
+        return None
+    if not remainder:
+        return Intent(type=IntentType.PLAY, query=None, index=None)
+    if remainder.startswith(" "):
+        query = remainder[1:].strip()
+    elif prefix in _PLAY_STRONG_PREFIXES:
+        query = remainder
+    else:
+        # Weak "放" without quantifier or bridge space would leak
+        # into 放心 / 放假 / 放弃 / 放大 / 放学.
+        return None
+    return Intent(type=IntentType.PLAY, query=query or None, index=None)
 
 
 _TRAILING_PUNCT = "。.，,！!？?；;：: \t\u3000"
@@ -353,25 +434,11 @@ class IntentRouter:
                 raw_text=text,
             )
 
-        # 6) Generic "play" — last among playback-related rules so that
-        # "继续播放" / "暂停" / "下一首" already matched above.
-        if normalized.startswith(_PLAY_COMMAND_PREFIXES):
-            remainder = normalized[len(_PLAY_COMMAND_PREFIXES[0]):].strip()
-            ordinal = parse_ordinal(remainder)
-            if remainder and ordinal is not None:
-                # "播放第二首" -> PLAY with explicit index, no leftover query.
-                return Intent(
-                    type=IntentType.PLAY,
-                    index=ordinal,
-                    query=None,
-                    raw_text=text,
-                )
-            return Intent(
-                type=IntentType.PLAY,
-                query=remainder or None,
-                index=ordinal,
-                raw_text=text,
-            )
+        # 6) Play commands. See _match_play_command for the prefix rules.
+        play_intent = _match_play_command(normalized)
+        if play_intent is not None:
+            play_intent.raw_text = text
+            return play_intent
 
         # 7) Otherwise treat as chat.
         return Intent(
