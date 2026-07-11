@@ -46,6 +46,127 @@ def orch_pair(temp_db_path: Path):
 # Local import to avoid collection-time confusion with Path type aliasing.
 from pathlib import Path  # noqa: E402
 
+# ============================================================
+# Phase 2 batch 3: artist + track_name strict mode
+# ============================================================
+
+
+def _replace_晴天_catalog(
+    orch, *, only_cover: bool, add_real_artist: bool = False
+) -> None:
+    """Replace the runtime's music service catalog with a 晴天
+    catalogue that has no real 周杰伦 version. Tests use this to
+    verify strict-mode refusal.
+
+    ``add_real_artist`` adds a "稻香 - 周杰伦" track to the
+    catalogue so that the artist-verification search can confirm
+    "周杰伦" is a real artist. Use it in tests that expect strict
+    mode to fire.
+    """
+    from app.schemas import TrackDTO
+
+    if only_cover:
+        tracks = [
+            TrackDTO(
+                id="cover-lucky",
+                name="晴天",
+                artists=["Lucky小爱"],
+                source="mock",
+                playable_url="http://example/audio.mp3",
+            ),
+        ]
+    else:
+        tracks = [
+            TrackDTO(
+                id="real",
+                name="晴天",
+                artists=["周杰伦"],
+                source="mock",
+                playable_url="http://example/audio.mp3",
+            ),
+        ]
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider._catalog = tracks
+    if add_real_artist:
+        # Inject a separate track under a different name so the
+        # upstream catalogue confirms "周杰伦" is a real artist
+        # without offering a real "晴天" cover.
+        provider._catalog.append(
+            TrackDTO(
+                id="daoxiang",
+                name="稻香",
+                artists=["周杰伦"],
+                source="mock",
+                playable_url="http://example/audio.mp3",
+            )
+        )
+    # The default ``MockMusicProvider.search`` only does a substring
+    # match on the full query; the strict-mode tests use
+    # ``"周杰伦的晴天"`` as the query string, which the mock's name
+    # field (``"晴天"``) does not contain. We replace the search
+    # method with a token-based matcher so the catalogue is reachable
+    # in the first place. We use ``any`` (rather than ``all``) so a
+    # cover track whose title happens to share a token still appears
+    # in the candidate list — strict mode then performs the real
+    # artist + title comparison.
+    async def _search(self, query, limit=10):  # noqa: ANN001
+        tokens = [
+            t for t in query.replace("的", " ").split() if t
+        ]
+        results = []
+        for track in provider._catalog:
+            haystacks = [track.name] + list(track.artists)
+            if any(t in h for t in tokens for h in haystacks):
+                results.append(self._attach_url(track))
+                if len(results) >= limit:
+                    break
+        return results
+
+    provider.search = _search.__get__(provider, type(provider))  # type: ignore[assignment]
+
+
+@pytest.mark.asyncio
+async def test_play_with_artist_and_track_refuses_cover(
+    temp_db_path: Path,
+) -> None:
+    """End-to-end: ``播放周杰伦的晴天`` when the only catalog matches
+    are a cover and a piano version must NOT play. The orchestrator
+    must surface the strict-miss message and the player must stay
+    silent.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, _ = _build_orchestrator(db)
+    _replace_晴天_catalog(orch, only_cover=True, add_real_artist=True)
+    response = await orch.handle("u1", "s1", "播放周杰伦的晴天")
+    assert response.intent.type.value == "play"
+    assert response.intent.artist == "周杰伦"
+    assert response.intent.track_name == "晴天"
+    # The reply rejects the play.
+    assert "没有找到周杰伦演唱的《晴天》" in response.reply
+    # No playback was started.
+    assert all(action[0] != "play" for action in player.actions)
+    assert response.playback.status != "playing"
+    assert response.playback.current_track is None
+    # The user / assistant messages were both persisted.
+    contents = [
+        r["content"] for r in orch._conversations.recent_messages("s1", limit=10)
+    ]
+    assert "播放周杰伦的晴天" in contents
+    assert any("没有找到周杰伦演唱的《晴天》" in m for m in contents)
+
+
+@pytest.mark.asyncio
+async def test_search_does_not_apply_strict_filter(orch_pair) -> None:
+    """``搜索周杰伦的晴天`` must keep showing all upstream results;
+    strict mode is PLAY-only.
+    """
+    orch, _, _ = orch_pair
+    response = await orch.handle("u1", "s1", "搜索周杰伦的晴天")
+    assert response.intent.type.value == "search_music"
+    # No PLAY happened.
+    assert response.playback.current_track is None
+
 
 @pytest.mark.asyncio
 async def test_search_to_play_loop(orch_pair) -> None:

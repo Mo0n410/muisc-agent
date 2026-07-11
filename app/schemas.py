@@ -32,6 +32,15 @@ class Intent(BaseModel):
     preference_sentiment: str | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     raw_text: str = ""
+    # Phase 2 batch 3: when the user explicitly names both an artist
+    # and a track title (e.g. "播放周杰伦的晴天"), the intent router
+    # splits them out of ``query``. The orchestrator then asks the
+    # music service to enforce a strict artist/title match so a
+    # different singer's cover is not played silently. Either field
+    # may be ``None`` — the strict mode only kicks in when **both**
+    # are populated and non-empty.
+    artist: str | None = None
+    track_name: str | None = None
 
 
 class ChatRequest(BaseModel):

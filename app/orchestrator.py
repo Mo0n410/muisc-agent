@@ -155,10 +155,15 @@ class Orchestrator:
     async def _handle_play(
         self, session_id: str, intent: Intent
     ) -> tuple[str, list, PlaybackStateDTO]:
+        # Phase 2 batch 3: pass the strict artist / track name so the
+        # music service can refuse to play a cover when the user
+        # explicitly named both fields.
         result = await self._music.play(
             session_id,
             query=intent.query,
             index=intent.index,
+            artist=intent.artist,
+            track_name=intent.track_name,
         )
         return result.reply, result.tracks, result.playback
 

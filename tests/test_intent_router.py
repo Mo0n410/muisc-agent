@@ -435,6 +435,65 @@ def test_play_with_ordinal(
     assert intent.query is None
 
 
+# ----------------------------------- artist / track split (Phase 2 batch 3)
+
+
+@pytest.mark.parametrize(
+    "text,expected_artist,expected_track",
+    [
+        ("播放周杰伦的晴天", "周杰伦", "晴天"),
+        ("给我放丁世光的小师妹", "丁世光", "小师妹"),
+        ("帮我放陈奕迅的十年", "陈奕迅", "十年"),
+        ("放 周杰伦的晴天", "周杰伦", "晴天"),
+        ("播放王菲的红豆", "王菲", "红豆"),
+        ("播放刀郎的西海情歌", "刀郎", "西海情歌"),
+    ],
+)
+def test_play_splits_artist_and_track(
+    router: IntentRouter, text: str, expected_artist: str, expected_track: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, intent
+    assert intent.artist == expected_artist, intent
+    assert intent.track_name == expected_track, intent
+    # The original query is preserved so the music provider can still
+    # search against the full string.
+    assert intent.query is not None and expected_artist in intent.query
+    assert intent.query is not None and expected_track in intent.query
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "播放晴天",
+        "放首摇滚乐",
+        "来点轻音乐",
+        # Possessor pronouns must not become artists.
+        "播放我的未来不是梦",
+        "播放你的答案",
+        "播放我们的歌",
+        "播放周杰伦",  # only artist, no " 的 Y"
+        # Common false-positive shapes that look like "X 的 Y" but
+        # are really one or two unrelated tokens. None of these may
+        # be split into artist / track_name.
+        "播放夏天的风",
+        "播放爱的代价",
+        "播放适合睡觉的音乐",
+        "播放下雨天的歌",
+        "播放好听的音乐",
+        "播放学习的音乐",
+        "播放开车的歌曲",
+    ],
+)
+def test_play_does_not_split_when_no_clear_artist_track(
+    router: IntentRouter, text: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, intent
+    assert intent.artist is None, (text, intent)
+    assert intent.track_name is None, (text, intent)
+
+
 @pytest.mark.parametrize(
     "text,expected_query",
     [

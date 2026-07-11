@@ -633,3 +633,65 @@ def test_no_globals_leak_between_assistant_runs(
     # The second run used ``runtime_b``, not the stale ``runtime_a``.
     assert runtime_a.close.await_count == 1
     assert runtime_b.close.await_count == 1
+
+
+# ------------------------------------- strict-mode bridge regression
+
+
+def test_strict_mode_rejection_propagates_through_voice_cli(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Spec F: when the assistant receives a strict-mode ask that
+    cannot be satisfied, the Runtime stays alive, the player is silent,
+    the user sees the rejection, and ``/quit`` still closes the runtime
+    exactly once.
+    """
+
+    from app import voice_cli as vc_mod
+
+    runtime = _FakeRuntime()
+    runtime.orchestrator.handle = AsyncMock(
+        return_value=MagicMock(
+            reply="没有找到周杰伦演唱的《晴天》，可能是音乐源暂未收录。",
+            intent=MagicMock(),
+            tracks=[],
+            playback=runtime.orchestrator.playback.return_value,
+        )
+    )
+
+    # The voice pipeline returns a transcript the CLI normalises and
+    # passes to the orchestrator. We bypass the real ``capture_and_transcribe``
+    # by pointing ``_build_pipeline`` at a stub that always returns a
+    # known transcript.
+    from app.voice.models import TranscriptionResult
+
+    class _StubPipeline:
+        async def capture_and_transcribe(self, duration_seconds: float) -> Any:
+            return TranscriptionResult.from_raw(
+                "<|zh|><|NEUTRAL|>播放周杰伦的晴天。",
+                text="播放周杰伦的晴天。",
+                inference_seconds=0.0,
+            )
+
+    monkeypatch.setattr(vc_mod, "_build_pipeline", lambda settings: _StubPipeline())
+    monkeypatch.setattr(
+        vc_mod, "build_application_runtime", AsyncMock(return_value=runtime)
+    )
+    monkeypatch.setattr(vc_mod, "PRE_RECORD_DELAY_SECONDS", 0.0)
+    # Empty Enter → one turn (which the strict-mode orchestrator returns
+    # the rejection), then /quit.
+    _inputs = iter(["", "/quit"])
+    monkeypatch.setattr(
+        builtins, "input", lambda prompt="": next(_inputs)
+    )
+
+    rc = _run_main_in_isolated_loop(
+        vc_mod.main, (["--assistant", "--user-id", "u1"],)
+    )
+    captured = capsys.readouterr()
+    out, err = captured.out, captured.err  # noqa: F841
+    assert rc == vc_mod.EXIT_OK
+    assert "没有找到周杰伦演唱的《晴天》" in out
+    # The Runtime is closed exactly once at session end, regardless of
+    # how many turns were recorded.
+    assert runtime.close.await_count == 1

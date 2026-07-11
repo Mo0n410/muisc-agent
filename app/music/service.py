@@ -3,10 +3,26 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import dataclass, field
+from enum import Enum
 
 from app.music.player import AudioPlayer, PlayerError
 from app.music.provider import MusicProvider
 from app.schemas import PlaybackStateDTO, TrackDTO
+
+
+class _ArtistValidation(Enum):
+    """Result of validating a Router-supplied artist candidate.
+
+    The three states exist because *unknown* and *known-bad* are not
+    the same thing: if the catalogue search fails for any reason we
+    MUST NOT fall back to a first-hit play, because we cannot tell
+    whether the first hit is a real version of the requested song or
+    a cover by a different artist.
+    """
+
+    VALID = "valid"          # Provider reachable AND artist matches an entry.
+    INVALID = "invalid"      # Provider reachable AND artist is NOT a real artist.
+    UNAVAILABLE = "unavailable"  # Provider unreachable; we cannot decide.
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +141,29 @@ class MusicService:
         *,
         query: str | None = None,
         index: int | None = None,
+        artist: str | None = None,
+        track_name: str | None = None,
     ) -> PlayResult:
+        # ``strict_candidate_*`` are the *Router's* guess at the
+        # artist/track split — they are not yet validated. The music
+        # service decides whether to enter strict mode based on
+        # whether the candidate artist is a *real* artist in the
+        # upstream search results.
+        strict_candidate_artist = (
+            artist.strip() if artist and artist.strip() else None
+        )
+        strict_candidate_track = (
+            track_name.strip() if track_name and track_name.strip() else None
+        )
+        strict_candidate_mode = bool(
+            strict_candidate_artist and strict_candidate_track
+        )
+        # We enter ``strict_artist`` only after confirming the candidate
+        # is a real artist name. ``strict_track`` matches the candidate
+        # *and* the upstream track titles.
+        strict_artist: str | None = None
+        strict_track: str | None = None
+
         state, lock = await self._state_for(session_id)
         async with lock:
             # 1) explicit index from search results
@@ -140,33 +178,153 @@ class MusicService:
                         reply=f"当前搜索结果只有 {len(state.search_results)} 首，请输入 1～{len(state.search_results)} 之间的序号。",
                         playback=self.snapshot(state),
                     )
-                return await self._play_track(state, state.search_results[index], rebuild_queue=True)
-
-            # 2) query-based: try to match against recent results first
-            if query:
-                match = self._match_in_results(state, query)
-                if match is not None:
-                    return await self._play_track(state, match, rebuild_queue=True)
-
-                # then try a real search
-                try:
-                    tracks = await self._provider.search(query, limit=10)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("provider.search failed during play: %s", exc)
-                    return PlayResult(
-                        reply="音乐服务暂时不可用，请稍后再试。",
-                        playback=self.snapshot(state),
+                # Strict mode (post-Validation) also validates the
+                # indexed track. Until we have a validated strict_artist
+                # we let the index pass through unchanged.
+                chosen = state.search_results[index]
+                if (
+                    strict_artist is not None
+                    and strict_track is not None
+                    and not self._matches_strict(
+                        chosen, strict_artist, strict_track
                     )
+                ):
+                    return self._strict_miss_reply(
+                        strict_artist, strict_track, self.snapshot(state)
+                    )
+                return await self._play_track(
+                    state,
+                    chosen,
+                    rebuild_queue=True,
+                    strict_label=(
+                        (strict_artist, strict_track)
+                        if strict_artist and strict_track
+                        else None
+                    ),
+                )
+
+            # 2) query-based: search, then decide strict / non-strict.
+            if query:
+                # 2a) search the full query exactly once. Re-use cached
+                # state.search_results when possible.
+                if (
+                    state.search_results
+                    and self._full_query_in_results(state, query)
+                ):
+                    tracks = list(state.search_results)
+                else:
+                    try:
+                        tracks = await self._provider.search(
+                            query, limit=10
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("provider.search failed during play: %s", exc)
+                        return PlayResult(
+                            reply="音乐服务暂时不可用，请稍后再试。",
+                            playback=self.snapshot(state),
+                        )
 
                 if not tracks:
                     return PlayResult(
                         reply=f"没有找到与「{query}」相关的歌曲。",
                         playback=self.snapshot(state),
                     )
-                # exact name match first
-                exact = next((t for t in tracks if t.name.strip() == query.strip()), None)
-                chosen = exact or tracks[0]
+
+                # 2b-d) Result-driven disambiguation.
+                #
+                # When the router gave us a candidate artist +
+                # candidate track, we must NOT use a full-query
+                # ``name == query`` match to bypass the artist
+                # validation — otherwise a Lucky小爱 cover of
+                # "周杰伦的晴天" would play despite the user asking
+                # specifically for "周杰伦". The decision tree is:
+                #
+                #   1. Did the full-query results already contain a
+                #      track whose ``artists`` field exactly matches
+                #      the candidate artist? If yes, the artist is
+                #      confirmed (VALID) and we go straight to the
+                #      strict artist + track_name match.
+                #   2. Otherwise issue at most one extra
+                #      ``provider.search(artist)`` round-trip to
+                #      confirm the artist.
+                #      * UNAVAILABLE → refuse to play (do not fall
+                #        back to a first hit).
+                #      * VALID → enter strict mode and refuse covers.
+                #      * INVALID → candidate is not a real artist;
+                #        NOW we may use a full-query title match,
+                #        and otherwise fall back to a first hit.
+                #   3. Without a candidate, the legacy non-strict
+                #      path runs (full-query title match then first
+                #      hit).
+                if strict_candidate_mode:
+                    if self._artist_in_tracks(
+                        tracks, strict_candidate_artist
+                    ):
+                        # Step 1: artist already confirmed by the
+                        # full-query result. No extra round-trip.
+                        artist_validation = _ArtistValidation.VALID
+                    else:
+                        # Step 2: confirm the artist via a single
+                        # extra search on the artist name.
+                        artist_validation = (
+                            await self._validate_artist_in_catalogue(
+                                strict_candidate_artist
+                            )
+                        )
+                    if artist_validation is _ArtistValidation.UNAVAILABLE:
+                        return self._unavailable_strict_reply(
+                            strict_candidate_artist,
+                            strict_candidate_track,
+                            self.snapshot(state),
+                        )
+                    if artist_validation is _ArtistValidation.VALID:
+                        strict_artist = strict_candidate_artist
+                        strict_track = strict_candidate_track
+                        # Step 1 cont.: strict match in the existing
+                        # ``tracks`` list. Never use a full-query title
+                        # match here — the user asked for a specific
+                        # artist, and "周杰伦的晴天" matching a
+                        # Lucky小爱 cover must be rejected.
+                        match = self._find_strict_match(
+                            tracks, strict_artist, strict_track
+                        )
+                        state.search_results = tracks
+                        if match is None:
+                            return self._strict_miss_reply(
+                                strict_artist,
+                                strict_track,
+                                self.snapshot(state),
+                            )
+                        state.search_results = [match] + [
+                            t for t in tracks if t.id != match.id
+                        ]
+                        return await self._play_track(
+                            state,
+                            match,
+                            rebuild_queue=True,
+                            strict_label=(strict_artist, strict_track),
+                        )
+                    # INVALID: the candidate is not a real artist.
+                    # Fall through to the non-strict path below; the
+                    # full query is allowed to be treated as a song
+                    # title here.
+                    strict_artist = None
+                    strict_track = None
+
+                # 2e) Non-strict path (no strict candidate, or the
+                # candidate was INVALID). Full-query exact-name match
+                # takes priority, then first hit. ``state.search_results``
+                # is always cached so "播放第二首" works.
                 state.search_results = tracks
+                full_name_match = next(
+                    (
+                        t for t in tracks
+                        if self._clean_track_name(t.name).lower()
+                        == self._clean_track_name(query).lower()
+                    ),
+                    None,
+                )
+                chosen = full_name_match or tracks[0]
                 return await self._play_track(state, chosen, rebuild_queue=True)
 
             # 3) no query, no index: resume paused or replay current queue item
@@ -344,6 +502,7 @@ class MusicService:
         track: TrackDTO,
         *,
         rebuild_queue: bool,
+        strict_label: tuple[str, str] | None = None,
     ) -> PlayResult:
         url = track.playable_url
         if not url:
@@ -358,16 +517,36 @@ class MusicService:
             if url:
                 track = track.model_copy(update={"playable_url": url})
         if not url:
-            return PlayResult(
-                reply=f"「{track.name}」当前不可播放。",
-                playback=self.snapshot(state),
-            )
+            # No playable URL — the strict label tells the user which
+            # artist/title they were trying to play, so they get a
+            # precise "found but unplayable" message instead of a
+            # generic refusal.
+            if strict_label is not None:
+                artist, track_name = strict_label
+                reply = (
+                    f"找到了{artist}演唱的《{track_name}》，"
+                    "但该歌曲当前不可播放。"
+                )
+            else:
+                reply = f"「{track.name}」当前不可播放。"
+            return PlayResult(reply=reply, playback=self.snapshot(state))
 
         if rebuild_queue:
+            # Default: queue mirrors the upstream search results (so
+            # "播放第二首" picks the right one). For strict-mode plays
+            # the caller rebuilds the queue via ``state.search_results``
+            # before ``_play_track`` is invoked, so the matched track
+            # already lives at ``queue_index``.
             queue = list(state.search_results) if state.search_results else [track]
             try:
                 idx = next(i for i, t in enumerate(queue) if t.id == track.id)
             except StopIteration:
+                # Strict mode prepended the matched track and appended
+                # the rest of the search results without it.
+                queue = [track] + [
+                    t for t in (state.search_results or [])
+                    if t.id != track.id
+                ]
                 idx = 0
             state.queue = queue
             state.queue_index = idx
@@ -406,6 +585,158 @@ class MusicService:
                 if q in artist.lower():
                     return track
         return None
+
+    # ----- Phase 2 batch 3: strict artist + track matching -----------
+
+    @staticmethod
+    def _clean_track_name(name: str) -> str:
+        """Strip surrounding whitespace and a trailing CJK / ASCII
+        full-stop for comparison.
+        """
+        return name.strip().rstrip("。.")
+
+    @classmethod
+    def _matches_strict(
+        cls,
+        track: TrackDTO,
+        artist: str,
+        track_name: str,
+    ) -> bool:
+        """A track is a *strict* match only if the song title equals the
+        requested one (modulo trivial punctuation / case) AND one of
+        its ``artists`` equals the requested artist.
+
+        Substring matches are rejected: ``"周杰伦翻唱"`` does not
+        match artist ``"周杰伦"``, and ``"原唱: 周杰伦"`` does not
+        match the artist either. Only the structured ``artists`` field
+        counts.
+        """
+        if cls._clean_track_name(track.name).lower() != cls._clean_track_name(
+            track_name
+        ).lower():
+            return False
+        wanted_artist = artist.strip().lower()
+        if not wanted_artist:
+            return False
+        for candidate in track.artists:
+            if candidate.strip().lower() == wanted_artist:
+                return True
+        return False
+
+    @classmethod
+    def _find_strict_match(
+        cls,
+        tracks: list[TrackDTO],
+        artist: str,
+        track_name: str,
+    ) -> TrackDTO | None:
+        for track in tracks:
+            if cls._matches_strict(track, artist, track_name):
+                return track
+        return None
+
+    @classmethod
+    def _strict_in_results(
+        cls,
+        state: SessionMusicState,
+        artist: str,
+        track_name: str,
+    ) -> TrackDTO | None:
+        return cls._find_strict_match(state.search_results, artist, track_name)
+
+    @classmethod
+    def _full_query_in_results(
+        cls, state: SessionMusicState, query: str
+    ) -> bool:
+        """Does the cached ``state.search_results`` already contain a
+        track whose name matches the *full* query?
+        """
+        if not state.search_results:
+            return False
+        wanted = cls._clean_track_name(query).lower()
+        if not wanted:
+            return False
+        return any(
+            cls._clean_track_name(t.name).lower() == wanted
+            for t in state.search_results
+        )
+
+    @classmethod
+    def _artist_in_tracks(
+        cls, tracks: list[TrackDTO], artist: str
+    ) -> bool:
+        """True iff any track in ``tracks`` has ``artist`` in its
+        ``artists`` field (exact match, case-folded).
+        """
+        wanted = artist.strip().casefold()
+        if not wanted:
+            return False
+        for track in tracks:
+            for candidate in track.artists:
+                if candidate.strip().casefold() == wanted:
+                    return True
+        return False
+
+    async def _validate_artist_in_catalogue(
+        self, artist: str
+    ) -> _ArtistValidation:
+        """Issue a single ``provider.search(artist, ...)`` round-trip
+        and check whether at least one returned track lists ``artist``
+        in its ``artists`` field.
+
+        Returns a three-valued result so the caller can distinguish
+        *the provider is fine but the artist is not real* from
+        *the provider itself is unreachable*. The latter must NOT
+        fall back to a non-strict first-hit play — that would
+        silently surface a cover whenever the music service has a
+        transient hiccup.
+        """
+        try:
+            results = await self._provider.search(artist, limit=10)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "provider.search for artist verification failed: %s", exc
+            )
+            return _ArtistValidation.UNAVAILABLE
+        if not results:
+            return _ArtistValidation.INVALID
+        if self._artist_in_tracks(results, artist):
+            return _ArtistValidation.VALID
+        return _ArtistValidation.INVALID
+
+    @staticmethod
+    def _strict_miss_reply(
+        artist: str, track_name: str, playback
+    ) -> PlayResult:
+        """User-visible reply for a strict-mode miss. We never play
+        anything in this branch; ``playback`` is the *current* snapshot
+        so a still-paused track stays paused and a clean session
+        stays idle.
+        """
+        return PlayResult(
+            reply=(
+                f"没有找到{artist}演唱的《{track_name}》，"
+                "可能是音乐源暂未收录或受版权限制。"
+            ),
+            playback=playback,
+        )
+
+    @staticmethod
+    def _unavailable_strict_reply(
+        artist: str, track_name: str, playback
+    ) -> PlayResult:
+        """The upstream catalogue could not be reached while we were
+        trying to verify the candidate artist. The user-visible reply
+        is *not* a strict-miss refusal (we never said the song does
+        not exist — we said we could not confirm) and we must NOT
+        fall back to a first-hit play: that would surface a different
+        singer's cover whenever the music service is transiently
+        unavailable.
+        """
+        return PlayResult(
+            reply="音乐服务暂时不可用，无法确认指定歌手版本，请稍后再试。",
+            playback=playback,
+        )
 
     @staticmethod
     def _track_label(track: TrackDTO | None) -> str:

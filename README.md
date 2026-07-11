@@ -149,6 +149,7 @@ scripts/smoke_test.py
 - Gemini 仅负责聊天和文字推荐；实际音乐动作必须由规则路由和 MusicService 执行。
 - CHAT 回复包含虚假播放宣称（如「正在播放」「为你播放」「马上播放」等）时，系统会替换为未执行提示，不会让 LLM 的幻觉回复到达用户。
 - Gemini 3.5 Flash 使用 `ThinkingLevel.MINIMAL` 并关闭 `include_thoughts`，避免隐藏思考消耗 `max_output_tokens` 预算并导致短回复截断。
+- 用户明确说「播放某歌手的某首歌」时，系统严格校验 TrackDTO.artists 字段；只有歌手精确匹配（忽略大小写与首尾空白）才会播放，找不到时返回「没有找到X演唱的《Y》」并拒绝静默换歌。受版权限制时同样明确提示，而不是落给用户一首 Lucky小爱或钢琴版的同名翻唱。
 
 ## 故障排查
 
