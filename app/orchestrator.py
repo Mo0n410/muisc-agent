@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 
 from app.intent_router import IntentRouter
 from app.llm.base import ChatLLM, LLMError
@@ -15,6 +16,32 @@ from app.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Anchored at the start of the reply (optionally after a short ack
+# "好，"/"好的，"/"没问题，"/"好："/"好的："/"没问题："). "正在播放" /
+# "现在播放" require an immediate song token (《…》 or ":" / "：" +
+# content); other phrases require any non-empty content. This keeps
+# ordinary sentences like "现在播放功能还不可用" / "好的，我不能真的
+# 为你播放歌曲" safe by construction.
+_CHAT_ACTION_CLAIM_RE = re.compile(
+    r"^\s*(?:(?:好|好的|没问题)[，,:：]\s*)?"
+    r"(?:(?:正在播放|现在播放)\s*(?:《[^》]+》|\s*[：:]\s*\S)"
+    r"|(?:已为你播放|已为您播放|为你播放|为您播放"
+    r"|给你播放|给您播放|马上播放|开始播放)\s*\S)"
+)
+
+_CHAT_SAFE_REPLY = (
+    "我可以为你推荐歌曲，但这次没有执行播放。"
+    "如果要播放，请说『播放歌曲名』或『放首摇滚乐』。"
+)
+
+
+def _guard_non_action_chat_reply(reply: str) -> str:
+    """Replace a CHAT reply that fabricates a playback action. Pure fn."""
+    if reply and _CHAT_ACTION_CLAIM_RE.match(reply):
+        return _CHAT_SAFE_REPLY
+    return reply
 
 
 class Orchestrator:
@@ -225,4 +252,14 @@ class Orchestrator:
         except LLMError as exc:
             logger.warning("LLM call failed: %s", exc)
             reply = "聊天服务暂时不可用，但你仍可以让我搜索或播放音乐。"
-        return reply, [], playback
+        # Code-level guard: CHAT never invokes MusicService, so any reply
+        # claiming playback was performed is a hallucination. We do NOT
+        # attempt fragile substring surgery on the original text — a
+        # fixed safety message is the only safe replacement.
+        safe_reply = _guard_non_action_chat_reply(reply)
+        if safe_reply != reply:
+            logger.warning(
+                "LLM reply claimed a playback action on the CHAT path; "
+                "replaced with safety message."
+            )
+        return safe_reply, [], playback

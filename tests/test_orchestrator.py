@@ -508,3 +508,170 @@ async def test_recommendation_routes_to_chat_without_playing(
     assert all(action[0] != "play" for action in player.actions)
     # The chat path consulted the FakeChatLLM.
     assert llm.calls != []
+
+
+# ------------------------------------------------ CHAT guard against hallucinated actions
+
+
+@pytest.mark.parametrize(
+    "fabricated_reply",
+    [
+        "正在播放《海阔天空》",
+        "好的，正在播放《海阔天空》",
+        "已为你播放《海阔天空》",
+        "好的，为您播放久石让的《Summer》",
+        "给你播放一首摇滚乐",
+        "马上播放《晴天》",
+        "开始播放《晴天》",
+        "现在播放《晴天》",
+        "现在播放：晴天",
+    ],
+)
+@pytest.mark.asyncio
+async def test_chat_guard_replaces_fabricated_action_reply(
+    temp_db_path: Path, fabricated_reply: str
+) -> None:
+    """If the LLM fabricates a playback claim on the CHAT path, the
+    orchestrator replaces the reply with a fixed safety message and
+    does NOT call the player.
+    """
+    from app.llm.fake import FakeChatLLM
+
+    db = Database(temp_db_path)
+    db.initialize()
+    player = FakePlayer()
+
+    class _ScriptedLLM(FakeChatLLM):
+        def __init__(self) -> None:
+            super().__init__(canned_reply=fabricated_reply)
+
+    orch, _, _ = _build_orchestrator(db, llm=_ScriptedLLM(), player=player)
+
+    response = await orch.handle("u1", "s1", "随便聊聊")
+    assert response.intent.type.value == "chat"
+    # The fixed safety message is used; the fabricated text is gone.
+    assert "这次没有执行播放" in response.reply
+    assert fabricated_reply != response.reply
+    # No playback action was issued by the player.
+    assert all(action[0] != "play" for action in player.actions)
+    # Playback state was not flipped to playing by this request.
+    if response.playback is not None:
+        assert response.playback.status != "playing"
+    # The user message AND the safety reply are both persisted; the
+    # fabricated text itself is not stored verbatim.
+    contents = [
+        row["content"]
+        for row in db.fetchall(
+            "SELECT content FROM messages WHERE session_id = ? ORDER BY id",
+            ("s1",),
+        )
+    ]
+    assert contents[-1] == response.reply
+    assert fabricated_reply not in contents
+
+
+@pytest.mark.parametrize(
+    "legitimate_reply",
+    [
+        "现在播放功能还不可用。",
+        "现在播放列表为空。",
+        "音乐播放器支持暂停和继续。",
+        "我不能为你播放歌曲，但可以提供推荐。",
+        "好的，我不能真的为你播放歌曲，但可以推荐。",
+        "我无法为您播放音乐。",
+        "我没有为你播放任何歌曲。",
+        "我可以为你播放列表中的歌曲。",
+        "好的，我可以为你播放列表中的歌曲。",
+        '"正在播放"表示播放器当前有歌曲。',
+        '好的，"正在播放"只是一个状态词。',
+        "「为你播放」只是示例措辞。",
+        '你可以说"播放海阔天空"。',
+        "我推荐 Beyond 的《海阔天空》。",
+    ],
+)
+@pytest.mark.asyncio
+async def test_chat_guard_keeps_legitimate_recommendations(
+    temp_db_path: Path, legitimate_reply: str
+) -> None:
+    """A reply that RECOMMENDS a song or DESCRIBES the player without
+    claiming an action was performed must be returned verbatim.
+    """
+    from app.llm.fake import FakeChatLLM
+
+    db = Database(temp_db_path)
+    db.initialize()
+    player = FakePlayer()
+
+    class _ScriptedLLM(FakeChatLLM):
+        def __init__(self) -> None:
+            super().__init__(canned_reply=legitimate_reply)
+
+    orch, _, _ = _build_orchestrator(db, llm=_ScriptedLLM(), player=player)
+
+    response = await orch.handle("u1", "s1", "随便聊聊")
+    assert response.intent.type.value == "chat"
+    assert response.reply == legitimate_reply
+
+
+@pytest.mark.asyncio
+async def test_play_path_is_not_guard_blocked(temp_db_path: Path) -> None:
+    """A real PLAY intent that genuinely called MusicService may
+    naturally surface "正在播放……" in the reply — the guard must
+    NOT touch non-CHAT branches.
+    """
+    db = Database(temp_db_path)
+    db.initialize()
+    player = FakePlayer()
+    orch, _, _ = _build_orchestrator(db, player=player)
+
+    response = await orch.handle("u1", "s1", "来点周杰伦")
+    assert response.intent.type.value == "play"
+    assert "正在播放" in response.reply
+    assert "这次没有执行播放" not in response.reply
+    # The player DID receive a play() call.
+    assert any(action[0] == "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_chat_guard_does_not_call_llm_a_second_time(
+    temp_db_path: Path,
+) -> None:
+    """Replacing a hallucinated reply must NOT trigger another Gemini
+    call. We count calls on the FakeChatLLM and assert it equals 1.
+    """
+    from app.llm.fake import FakeChatLLM
+
+    db = Database(temp_db_path)
+    db.initialize()
+    player = FakePlayer()
+
+    class _ScriptedLLM(FakeChatLLM):
+        def __init__(self) -> None:
+            super().__init__(canned_reply="正在播放《海阔天空》")
+
+    llm = _ScriptedLLM()
+    orch, _, _ = _build_orchestrator(db, llm=llm, player=player)
+
+    await orch.handle("u1", "s1", "随便聊聊")
+    # Only the single chat call; the guard does not retry.
+    assert len(llm.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_chat_guard_does_not_apply_when_llm_error(temp_db_path: Path) -> None:
+    """The fallback message on LLMError ('聊天服务暂时不可用……') must
+    remain unchanged by the guard.
+    """
+    from app.llm.base import LLMError
+    from app.llm.fake import FakeChatLLM
+
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class _BrokenLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            raise LLMError("network down")
+
+    orch, _, _ = _build_orchestrator(db, llm=_BrokenLLM())
+    response = await orch.handle("u1", "s1", "随便聊聊")
+    assert response.reply == "聊天服务暂时不可用，但你仍可以让我搜索或播放音乐。"
