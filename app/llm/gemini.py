@@ -118,11 +118,22 @@ class GeminiChatLLM(ChatLLM):
         # The current user input is appended exactly once, after history.
         contents.append({"role": "user", "parts": [{"text": user_text}]})
 
-        config: dict[str, Any] = {
-            "system_instruction": SYSTEM_PROMPT,
-            "temperature": 0.6,
-            "max_output_tokens": 512,
-        }
+        # Gemini 3.5 Flash defaults to enabling internal "thinking"
+        # which silently consumes a large portion of the
+        # ``max_output_tokens`` budget and truncates the visible reply.
+        # We pin ``thinking_level=MINIMAL`` and disable ``include_thoughts``
+        # so the budget goes to the actual reply.
+        from google.genai import types as _genai_types  # lazy import
+
+        config = _genai_types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.6,
+            max_output_tokens=512,
+            thinking_config=_genai_types.ThinkingConfig(
+                thinking_level=_genai_types.ThinkingLevel.MINIMAL,
+                include_thoughts=False,
+            ),
+        )
 
         # The google-genai SDK exposes the real call as `client.aio.models
         # .generate_content(...)` which returns a coroutine. We must await it

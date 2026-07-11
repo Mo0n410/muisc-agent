@@ -148,6 +148,7 @@ scripts/smoke_test.py
 
 - Gemini 仅负责聊天和文字推荐；实际音乐动作必须由规则路由和 MusicService 执行。
 - CHAT 回复包含虚假播放宣称（如「正在播放」「为你播放」「马上播放」等）时，系统会替换为未执行提示，不会让 LLM 的幻觉回复到达用户。
+- Gemini 3.5 Flash 使用 `ThinkingLevel.MINIMAL` 并关闭 `include_thoughts`，避免隐藏思考消耗 `max_output_tokens` 预算并导致短回复截断。
 
 ## 故障排查
 

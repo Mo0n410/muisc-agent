@@ -264,3 +264,63 @@ async def test_no_runtime_warning_no_dangling_coroutine(
     # the test if any error-level warning leaked.
     offending = [w for w in recwarn.list if "never awaited" in str(w.message)]
     assert not offending, offending
+
+
+# --------------------------------------------------- GenerateContentConfig wiring
+
+
+@pytest.mark.asyncio
+async def test_generate_content_config_is_proper_sdk_object() -> None:
+    """The google-genai SDK accepts GenerateContentConfig, not a plain
+    dict, for ``thinking_config``. We assert that we pass a real
+    ``GenerateContentConfig`` instance.
+    """
+    from google.genai import types as genai_types
+
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(user_text="hi", history=[], preferences=[])
+
+    cfg = generate.call_args.kwargs["config"]
+    assert isinstance(cfg, genai_types.GenerateContentConfig)
+
+
+@pytest.mark.asyncio
+async def test_generate_content_config_token_and_temperature() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(user_text="hi", history=[], preferences=[])
+
+    cfg = generate.call_args.kwargs["config"]
+    assert cfg.max_output_tokens == 512
+    assert cfg.temperature == 0.6
+
+
+@pytest.mark.asyncio
+async def test_thinking_config_minimal_and_no_include() -> None:
+    """Gemini 3.5 Flash defaults to consuming part of the output budget
+    on internal "thinking". We must explicitly switch to MINIMAL and
+    disable ``include_thoughts`` so the budget goes to the reply.
+    """
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    await llm.chat(user_text="hi", history=[], preferences=[])
+
+    cfg = generate.call_args.kwargs["config"]
+    assert cfg.thinking_config is not None
+    assert cfg.thinking_config.thinking_level.value == "MINIMAL"
+    assert cfg.thinking_config.include_thoughts is False
+
+
+@pytest.mark.asyncio
+async def test_generate_content_awaited_exactly_once_with_config() -> None:
+    llm = GeminiChatLLM(api_key="k", model="m")
+    generate = _wire_client(llm, response=_make_response("ok"))
+
+    text = await llm.chat(user_text="hi", history=[], preferences=[])
+    assert text == "ok"
+    assert generate.await_count == 1
+    assert generate.call_count == 1
