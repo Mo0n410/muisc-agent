@@ -25,6 +25,7 @@ import asyncio
 import logging
 import re
 import tempfile
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from pathlib import Path
@@ -69,9 +70,10 @@ EXIT_RUNTIME = 6
 EXIT_STARTUP_ERROR = 7
 
 
-# Visible delay between "准备录音" and the actual capture start.
-# Pulled into a module-level constant so tests can monkeypatch it.
-PRE_RECORD_DELAY_SECONDS: float = 2.0
+# Optional visible delay before capture. Push-to-talk starts immediately by
+# default so short commands do not pay an unnecessary two-second penalty.
+# Kept module-level so tests and local experiments can monkeypatch it.
+PRE_RECORD_DELAY_SECONDS: float = 0.0
 
 
 # Trailing punctuation we are happy to strip from a recognised
@@ -270,9 +272,8 @@ async def _run_once(settings: Settings) -> int:
         print(message)
         return code
 
-    print(f"{PRE_RECORD_DELAY_SECONDS:g} 秒后开始录音……")
-    await asyncio.sleep(PRE_RECORD_DELAY_SECONDS)
-    print("请开始说话")
+    await _announce_recording_start()
+    capture_started = time.perf_counter()
 
     try:
         result = await pipeline.capture_and_transcribe(settings.voice_record_seconds)
@@ -284,11 +285,13 @@ async def _run_once(settings: Settings) -> int:
         print(message)
         return code
 
+    capture_elapsed = time.perf_counter() - capture_started
     print(f"识别结果：{result.text}")
     print(
         f"capture_sample_rate={settings.voice_capture_sample_rate} "
         f"asr_sample_rate={settings.voice_asr_sample_rate} "
         f"duration={settings.voice_record_seconds}s "
+        f"capture_asr_elapsed={capture_elapsed:.3f}s "
         f"asr_inference={result.inference_seconds:.3f}s"
     )
     return EXIT_OK
@@ -448,6 +451,33 @@ async def _default_input_reader() -> Callable[[], Awaitable[str]]:
     return _read
 
 
+async def _announce_recording_start() -> None:
+    """Announce the capture transition without adding default latency."""
+    if PRE_RECORD_DELAY_SECONDS > 0:
+        print(f"{PRE_RECORD_DELAY_SECONDS:g} 秒后开始录音……")
+        await asyncio.sleep(PRE_RECORD_DELAY_SECONDS)
+    print("开始录音，请说话")
+
+
+def _print_turn_timing(
+    *,
+    capture_asr_seconds: float,
+    orchestrator_seconds: float,
+    tts_synthesis_seconds: float,
+    tts_playback_seconds: float,
+    total_seconds: float,
+) -> None:
+    """Print safe per-stage wall-clock timings for a completed assistant turn."""
+    print(
+        "本轮耗时："
+        f"采集/识别 {capture_asr_seconds:.3f}s，"
+        f"处理 {orchestrator_seconds:.3f}s，"
+        f"TTS 合成 {tts_synthesis_seconds:.3f}s，"
+        f"TTS 播放 {tts_playback_seconds:.3f}s，"
+        f"总计 {total_seconds:.3f}s"
+    )
+
+
 async def _assistant_turn(
     pipeline: VoicePipeline,
     runtime,
@@ -460,9 +490,9 @@ async def _assistant_turn(
     """One push-to-talk iteration. Always returns normally; per-turn
     errors are turned into a printed line.
     """
-    print(f"{PRE_RECORD_DELAY_SECONDS:g} 秒后开始录音……")
-    await asyncio.sleep(PRE_RECORD_DELAY_SECONDS)
-    print("请开始说话")
+    turn_started = time.perf_counter()
+    await _announce_recording_start()
+    capture_started = time.perf_counter()
 
     try:
         result = await pipeline.capture_and_transcribe(settings.voice_record_seconds)
@@ -480,12 +510,14 @@ async def _assistant_turn(
         print(f"语音链路异常：{exc}")
         return
 
+    capture_elapsed = time.perf_counter() - capture_started
     print(f"识别结果：{result.text}")
     normalized = _normalize_transcript(result.text)
     if not normalized:
         print("没有识别到有效文字。")
         return
 
+    orchestrator_started = time.perf_counter()
     try:
         response = await runtime.orchestrator.handle(
             user_id, session_id, normalized
@@ -494,20 +526,35 @@ async def _assistant_turn(
         print(f"助手> 抱歉，处理请求时出错：{exc}")
         return
 
+    orchestrator_elapsed = time.perf_counter() - orchestrator_started
     print(f"助手> {response.reply}")
 
     # TTS + ducking. The reply is short-circuited silently if it is
     # empty; otherwise we always try to speak it, and we never let a
     # TTS / playback failure take the loop down.
     if not (response.reply or "").strip():
+        _print_turn_timing(
+            capture_asr_seconds=capture_elapsed,
+            orchestrator_seconds=orchestrator_elapsed,
+            tts_synthesis_seconds=0.0,
+            tts_playback_seconds=0.0,
+            total_seconds=time.perf_counter() - turn_started,
+        )
         return
-    await _speak_reply(
+    tts_synthesis_elapsed, tts_playback_elapsed = await _speak_reply(
         response_reply=response.reply,
         runtime=runtime,
         session_id=session_id,
         settings=settings,
         tts_synthesizer=tts_synthesizer,
         audio_player=audio_player,
+    )
+    _print_turn_timing(
+        capture_asr_seconds=capture_elapsed,
+        orchestrator_seconds=orchestrator_elapsed,
+        tts_synthesis_seconds=tts_synthesis_elapsed,
+        tts_playback_seconds=tts_playback_elapsed,
+        total_seconds=time.perf_counter() - turn_started,
     )
 
 
@@ -519,7 +566,7 @@ async def _speak_reply(
     settings: Settings,
     tts_synthesizer: Any,
     audio_player: Any,
-) -> None:
+) -> tuple[float, float]:
     """Synthesise ``response_reply`` to a temporary wav and play it.
 
     Volume ducking is applied around the playback window: the music
@@ -538,6 +585,8 @@ async def _speak_reply(
     from app.voice.errors import VoiceTTSFailure  # noqa: WPS433
 
     music = runtime.orchestrator.music_service
+    synthesis_elapsed = 0.0
+    playback_elapsed = 0.0
     original_volume: int | None = None
     ducked = False
     snapshot = None
@@ -558,19 +607,23 @@ async def _speak_reply(
     try:
         with tempfile.TemporaryDirectory(prefix="ma-tts-") as tmp:
             tts_wav = Path(tmp) / "reply.wav"
+            synthesis_started = time.perf_counter()
             try:
                 tts_synthesizer.synthesize(response_reply, tts_wav)
             except VoiceTTSFailure as exc:
                 print(f"TTS 合成失败：{exc}")
-                return
+                return synthesis_elapsed, playback_elapsed
             except Exception as exc:  # noqa: BLE001
                 print(f"TTS 合成异常：{exc}")
-                return
+                return synthesis_elapsed, playback_elapsed
+            synthesis_elapsed = time.perf_counter() - synthesis_started
+            playback_started = time.perf_counter()
             try:
                 audio_player.play_wav(tts_wav)
             except Exception as exc:  # noqa: BLE001
                 print(f"播放 TTS 失败：{exc}")
-                return
+                return synthesis_elapsed, playback_elapsed
+            playback_elapsed = time.perf_counter() - playback_started
     finally:
         # 1. Give Bluetooth audio devices a moment to reset their
         # internal sample-rate / routing state before we restore
@@ -591,6 +644,8 @@ async def _speak_reply(
                 await music.set_volume(session_id, original_volume)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("ducking restore failed: %s", exc)
+
+    return synthesis_elapsed, playback_elapsed
 
 
 # ---------------------------------------------------------------- main

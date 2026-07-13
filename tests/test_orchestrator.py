@@ -11,6 +11,7 @@ from app.music.player import FakePlayer
 from app.music.service import MusicService
 from app.orchestrator import Orchestrator
 from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.playback_history_repository import PlaybackHistoryRepository
 from app.repositories.preference_repository import PreferenceRepository
 from app.schemas import IntentType
 
@@ -30,6 +31,7 @@ def _build_orchestrator(
         music_service=service,
         conversation_repo=ConversationRepository(db),
         preference_repo=PreferenceRepository(db),
+        playback_history_repo=PlaybackHistoryRepository(db),
         llm=fake_llm,
         max_context_messages=12,
     )
@@ -707,7 +709,6 @@ async def test_chat_guard_replaces_fabricated_action_reply(
         '好的，"正在播放"只是一个状态词。',
         "「为你播放」只是示例措辞。",
         '你可以说"播放海阔天空"。',
-        "我推荐 Beyond 的《海阔天空》。",
     ],
 )
 @pytest.mark.asyncio
@@ -796,3 +797,299 @@ async def test_chat_guard_does_not_apply_when_llm_error(temp_db_path: Path) -> N
     orch, _, _ = _build_orchestrator(db, llm=_BrokenLLM())
     response = await orch.handle("u1", "s1", "随便聊聊")
     assert response.reply == "聊天服务暂时不可用，但你仍可以让我搜索或播放音乐。"
+
+@pytest.mark.asyncio
+async def test_recommendation_confirmation_plays_pending_song_and_records_history(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            self.calls.append({"user_text": user_text, "history": history, "preferences": preferences})
+            return "我推荐《晴天》，需要播放吗？"
+
+    llm = RecommendingLLM()
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    response = await orch.handle("u1", "s1", "给我推荐一首摇滚乐")
+    assert response.intent.type == IntentType.CHAT
+    assert response.playback.current_track is None
+    assert all(action[0] != "play" for action in player.actions)
+
+    confirmed = await orch.handle("u1", "s1", "好")
+    assert confirmed.intent.type == IntentType.PLAY
+    assert "晴天" in confirmed.reply
+    assert any(action[0] == "play" for action in player.actions)
+    rows = db.fetchall(
+        "SELECT user_id, session_id, track_name FROM playback_history"
+    )
+    assert [tuple(row) for row in rows] == [("u1", "s1", "晴天")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("confirmation", ["需要", "播放"])
+async def test_pending_single_recommendation_accepts_common_asr_confirmations(
+    temp_db_path: Path, confirmation: str
+) -> None:
+    """ASR short replies confirm only the active recommendation slot."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return "我推荐《晴天》。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    await orch.handle("u1", "s1", "给我推荐一首歌")
+
+    confirmed = await orch.handle("u1", "s1", confirmation)
+
+    assert confirmed.intent.type == IntentType.PLAY
+    assert confirmed.playback.current_track is not None
+    assert confirmed.playback.current_track.name == "晴天"
+    assert confirmed.reply == "正在播放：晴天 - 周杰伦"
+    assert [action[0] for action in player.actions].count("play") == 1
+
+
+@pytest.mark.asyncio
+async def test_bare_play_without_a_pending_recommendation_keeps_normal_behavior(
+    temp_db_path: Path,
+) -> None:
+    """“播放” is not treated as a confirmation when there is no slot."""
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, _ = _build_orchestrator(db)
+
+    response = await orch.handle("u1", "s1", "播放")
+
+    assert response.intent.type == IntentType.PLAY
+    assert "请先告诉我你想听什么" in response.reply
+    assert all(action[0] != "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_playback_history_command_is_read_only(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, _ = _build_orchestrator(db)
+    await orch.handle("u1", "s1", "播放晴天")
+    history = await orch.handle("u1", "s1", "最近播放")
+    assert history.intent.type == IntentType.SHOW_HISTORY
+    assert "晴天" in history.reply
+    assert [action[0] for action in player.actions].count("play") == 1
+
+@pytest.mark.asyncio
+async def test_recommendation_deduplicates_a_title_repeated_in_its_description(
+    temp_db_path: Path,
+) -> None:
+    """A repeated title in the explanation must not become a second song."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return (
+                "我推荐周杰伦的《晴天》，这首歌有着非常复古且细腻的风格；"
+                "《晴天》的旋律也很抓耳。"
+            )
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    response = await orch.handle("u1", "s1", "给我推荐一首歌")
+
+    assert [track.name for track in response.tracks] == ["晴天"]
+    assert response.tracks[0].artists == ["周杰伦"]
+    assert response.reply == "我推荐《晴天》- 周杰伦，需要直接播放吗？"
+    assert "播放第一首" not in response.reply
+    assert all(action[0] != "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_single_song_recommendation_keeps_only_one_llm_candidate(
+    temp_db_path: Path,
+) -> None:
+    """An explicit “一首” request must not turn into a selectable list."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return "我推荐周杰伦的《晴天》；或者《稻香》也很适合。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    response = await orch.handle("u1", "s1", "给我推荐一首歌")
+
+    assert [track.name for track in response.tracks] == ["晴天"]
+    assert response.reply == "我推荐《晴天》- 周杰伦，需要直接播放吗？"
+    assert "播放第一首" not in response.reply
+    assert all(action[0] != "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_change_track_starts_a_different_recommendation_immediately(
+    temp_db_path: Path,
+) -> None:
+    """“换一首” starts a different song and never asks for a choice."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            assert user_text == "换一首"
+            return "我推荐周杰伦的《晴天》；或者《稻香》也不错。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    await orch.handle("u1", "s1", "播放晴天")
+
+    changed = await orch.handle("u1", "s1", "换一首")
+
+    assert changed.intent.type == IntentType.PLAY
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.name == "稻香"
+    assert changed.reply == "正在播放：稻香 - 周杰伦"
+    assert "播放第一首" not in changed.reply
+    assert [action[0] for action in player.actions].count("play") == 2
+    rows = db.fetchall("SELECT track_name FROM playback_history ORDER BY id")
+    assert [row["track_name"] for row in rows] == ["晴天", "稻香"]
+
+
+@pytest.mark.asyncio
+async def test_change_track_falls_back_to_a_playable_related_song(
+    temp_db_path: Path,
+) -> None:
+    """Unavailable LLM suggestions do not stop an unqualified song change."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            assert user_text == "换一首"
+            return "我推荐陈奕迅的《不存在》。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    await orch.handle("u1", "s1", "播放晴天")
+
+    changed = await orch.handle("u1", "s1", "换一首")
+
+    assert changed.intent.type == IntentType.PLAY
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.name == "十年"
+    assert changed.reply == "正在播放：十年 - 陈奕迅"
+    assert "不存在" not in changed.reply
+    assert "版权限制" not in changed.reply
+    assert [action[0] for action in player.actions].count("play") == 2
+
+
+@pytest.mark.asyncio
+async def test_multi_song_recommendation_returns_selectable_local_results(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return "我推荐《晴天》或者《稻香》，都很适合现在听。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    response = await orch.handle("u1", "s1", "给我推荐几首歌")
+    assert response.intent.type == IntentType.CHAT
+    assert [track.name for track in response.tracks] == ["晴天", "稻香"]
+    assert "1. 《晴天》" in response.reply
+    assert "2. 《稻香》" in response.reply
+    assert "播放第一首" in response.reply
+    assert all(action[0] != "play" for action in player.actions)
+
+    selected = await orch.handle("u1", "s1", "播放第二首")
+    assert selected.intent.type == IntentType.PLAY
+    assert "稻香" in selected.reply
+    assert [action[0] for action in player.actions].count("play") == 1
+    rows = db.fetchall("SELECT track_name FROM playback_history")
+    assert [row["track_name"] for row in rows] == ["稻香"]
+
+
+@pytest.mark.asyncio
+async def test_multi_song_recommendation_asks_for_selection_on_generic_confirmation(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return "我推荐《晴天》和《稻香》。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    await orch.handle("u1", "s1", "推荐几首歌")
+    confirmation = await orch.handle("u1", "s1", "好")
+    assert confirmation.intent.type == IntentType.CHAT
+    assert "播放第一首" in confirmation.reply
+    assert [track.name for track in confirmation.tracks] == ["晴天", "稻香"]
+    assert all(action[0] != "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_recommendation_slot_is_cleared_after_an_unrelated_turn(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            if "推荐" in user_text:
+                return "我推荐《晴天》。"
+            return "我在这里。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    await orch.handle("u1", "s1", "推荐一首歌")
+    await orch.handle("u1", "s1", "今天天气怎么样")
+    after_change = await orch.handle("u1", "s1", "好")
+    assert after_change.intent.type == IntentType.CHAT
+    assert all(action[0] != "play" for action in player.actions)
+
+@pytest.mark.asyncio
+async def test_recommendation_skips_unresolved_candidates_instead_of_offering_them(
+    temp_db_path: Path,
+) -> None:
+    """Generic recommendations only show songs already verified playable."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return (
+                "我推荐你听听陈奕迅的《不存在》；"
+                "或者周杰伦的《晴天》。"
+            )
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    response = await orch.handle("u1", "s1", "给我推荐一首歌")
+
+    assert [track.name for track in response.tracks] == ["晴天"]
+    assert response.reply == "我推荐《晴天》- 周杰伦，需要直接播放吗？"
+    assert "不存在" not in response.reply
+    assert "版权限制" not in response.reply
+    assert all(action[0] != "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
+async def test_recommendation_falls_back_to_a_playable_song_by_named_artist(
+    temp_db_path: Path,
+) -> None:
+    """A generic recommendation should recover from an unavailable named song."""
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            return "我推荐陈奕迅的《不存在》。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    response = await orch.handle("u1", "s1", "给我推荐一首歌")
+
+    assert [track.name for track in response.tracks] == ["十年"]
+    assert response.reply == "我推荐《十年》- 陈奕迅，需要直接播放吗？"
+    assert "不存在" not in response.reply
+    assert "版权限制" not in response.reply
+    assert all(action[0] != "play" for action in player.actions)

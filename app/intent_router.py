@@ -52,6 +52,7 @@ _RESUME_KEYWORDS = ("继续播放", "恢复播放", "继续")
 _PAUSE_KEYWORDS = ("暂停", "停一下")
 _NOW_PLAYING_KEYWORDS = ("现在播放什么", "正在播放什么", "当前歌曲")
 _QUEUE_KEYWORDS = ("播放列表", "当前队列", "播放队列")
+_HISTORY_KEYWORDS = ("播放历史", "最近播放", "听过什么", "我听过的歌")
 _NEXT_KEYWORDS = ("下一首", "切下一首")
 _PREVIOUS_KEYWORDS = ("上一首", "切上一首")
 
@@ -518,6 +519,9 @@ class IntentRouter:
 
         if any(word in normalized for word in _QUEUE_KEYWORDS):
             return Intent(type=IntentType.SHOW_QUEUE, raw_text=text)
+
+        if any(word in normalized for word in _HISTORY_KEYWORDS):
+            return Intent(type=IntentType.SHOW_HISTORY, raw_text=text)
 
         # 5) Search prefixes (search/找一下/帮我找/搜一下).
         search_match = re.match(r"^(搜索|搜一下|找一下|帮我找)\s*(.+)$", normalized)

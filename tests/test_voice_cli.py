@@ -116,10 +116,11 @@ def _make_capture_then_transcribe(side_effect_or_value):
 
 @pytest.fixture(autouse=True)
 def _no_real_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every CLI test should be near-instant: we don't want to
-    actually wait the 2 seconds the production code pauses before
-    starting the capture. Tests that care about the value override
-    it again, but the autouse fixture guarantees we never block.
+    """Every CLI test should be near-instant if a test enables a delay.
+
+    Production push-to-talk starts immediately. The fixture still pins
+    the delay to zero so a future test cannot accidentally add a real
+    wait to the suite.
     """
     monkeypatch.setattr(_voice_cli, "PRE_RECORD_DELAY_SECONDS", 0.0)
 
@@ -153,8 +154,8 @@ def test_cli_success(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixt
     captured = capsys.readouterr()
     out, err = captured.out, captured.err
     assert rc == EXIT_OK
-    assert "秒后开始录音" in out
-    assert "请开始说话" in out
+    assert "开始录音，请说话" in out
+    assert "秒后开始录音" not in out
     assert "识别结果：播放周杰伦的晴天" in out
     assert "capture_sample_rate=24000" in out
     assert "asr_sample_rate=16000" in out
@@ -380,24 +381,31 @@ def test_cli_once_is_required(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_cli_never_real_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Confirm the production code's 2-second pre-record delay is
-    replaced by the autouse test fixture, so the suite stays fast.
-    """
+    """Confirm the zero-delay default keeps a one-shot CLI run fast."""
     import time
 
     _wire_pipeline(monkeypatch, _make_ok_result())
     _patch_settings(monkeypatch, _settings())
 
-    # The autouse fixture sets PRE_RECORD_DELAY_SECONDS=0.0; if it
-    # were broken we'd block for 2 real seconds here.
+    # The production default and the autouse fixture are both zero;
+    # if either changes unexpectedly this run must still not sleep.
     t0 = time.perf_counter()
     rc = main(["--once"])
     elapsed = time.perf_counter() - t0
     assert rc == EXIT_OK
-    # Generous threshold: real production wait is 2.0s; even with
-    # 100ms of asyncio overhead the autouse fixture keeps us well
-    # under one second.
+    # Generous threshold for normal asyncio startup overhead.
     assert elapsed < 1.0, f"CLI took {elapsed:.3f}s — autouse sleep fix is broken"
+
+
+def test_default_voice_record_window_is_three_seconds() -> None:
+    """The project default favors prompt short-command responses."""
+    settings = Settings(_env_file=None)
+    assert settings.voice_record_seconds == 3.0
+
+
+def test_pre_record_delay_defaults_to_zero() -> None:
+    """Push-to-talk must not add a fixed countdown before recording."""
+    assert _voice_cli.PRE_RECORD_DELAY_SECONDS == 0.0
 
 
 def _make_ok_result():

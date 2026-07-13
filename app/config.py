@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     voice_capture_sample_rate: int = Field(default=24000, gt=0)
     voice_asr_sample_rate: int = Field(default=16000, gt=0)
     voice_channels: int = Field(default=1, ge=1)
-    voice_record_seconds: float = Field(default=5.0, gt=0, le=60)
+    voice_record_seconds: float = Field(default=3.0, gt=0, le=60)
     voice_vad_model: str = Field(default="fsmn-vad")
     voice_asr_model: str = Field(default="iic/SenseVoiceSmall")
     voice_asr_device: str = Field(default="cpu")

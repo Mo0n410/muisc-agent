@@ -332,6 +332,10 @@ def test_assistant_passes_normalized_transcript_to_orchestrator(
     captured = capsys.readouterr()
     assert "识别结果：播放周杰伦的晴天。" in captured.out
     assert "助手> 好的，了解到你喜欢周杰伦。" in captured.out
+    assert "本轮耗时：采集/识别" in captured.out
+    assert "TTS 合成" in captured.out
+    assert "TTS 播放" in captured.out
+    assert "总计" in captured.out
 
 
 def test_assistant_quit_closes_runtime_once(

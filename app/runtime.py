@@ -22,6 +22,7 @@ from app.music.provider import MusicProvider
 from app.music.service import MusicService
 from app.orchestrator import Orchestrator
 from app.repositories.conversation_repository import ConversationRepository
+from app.repositories.playback_history_repository import PlaybackHistoryRepository
 from app.repositories.preference_repository import PreferenceRepository
 
 logger = logging.getLogger(__name__)
@@ -109,6 +110,7 @@ async def build_application_runtime(
             music_service=service,
             conversation_repo=ConversationRepository(db),
             preference_repo=PreferenceRepository(db),
+            playback_history_repo=PlaybackHistoryRepository(db),
             llm=llm,
             max_context_messages=resolved.max_context_messages,
             max_preferences=20,

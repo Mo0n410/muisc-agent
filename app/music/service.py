@@ -47,6 +47,7 @@ class PlayResult:
     reply: str
     playback: PlaybackStateDTO
     tracks: list[TrackDTO] = field(default_factory=list)
+    played_track: TrackDTO | None = None
 
 
 class MusicService:
@@ -134,6 +135,192 @@ class MusicService:
                 playback=self.snapshot(state),
                 tracks=tracks,
             )
+
+    async def resolve_recommendation_tracks(
+        self, candidates: list[tuple[str, str | None]], *, limit: int = 5
+    ) -> list[TrackDTO]:
+        """Resolve only *playable* named recommendations without starting them.
+
+        A recommendation is not an explicit request for a particular song.
+        Therefore an upstream search hit alone is insufficient: before the
+        assistant presents it (or uses it for ``换一首``), we must obtain its
+        playable URL. Unplayable and unverified candidates are skipped so the
+        assistant can try another recommendation instead of exposing a
+        copyright/availability failure for a song the user did not choose.
+
+        This intentionally bypasses a session's ``search_results``: resolving
+        chat recommendations must not change the user's normal search list.
+        """
+        resolved: list[TrackDTO] = []
+        seen_ids: set[str] = set()
+        for raw_title, artist in candidates[:limit]:
+            title = raw_title.strip()
+            if not title:
+                continue
+            queries = [f"{artist} {title}"] if artist else []
+            queries.append(title)
+            matches: list[TrackDTO] = []
+            seen_match_ids: set[str] = set()
+            for query in queries:
+                try:
+                    search_matches = await self._provider.search(query, limit=10)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "provider.search failed resolving recommendation: %s", exc
+                    )
+                    continue
+                for track in search_matches:
+                    if track.id not in seen_match_ids:
+                        matches.append(track)
+                        seen_match_ids.add(track.id)
+            expected = self._clean_track_name(title).casefold()
+            exact_matches = [
+                track
+                for track in matches
+                if self._clean_track_name(track.name).casefold() == expected
+            ]
+            if artist:
+                wanted_artist = artist.casefold()
+                exact_matches = [
+                    track
+                    for track in exact_matches
+                    if any(
+                        name.strip().casefold() == wanted_artist
+                        for name in track.artists
+                    )
+                ]
+
+            # Search results can contain more than one version of the exact
+            # song. Keep trying exact matches until a playable version is
+            # found; an unavailable first hit must not hide a later playable
+            # one from a generic recommendation.
+            for exact in exact_matches:
+                if exact.id in seen_ids:
+                    continue
+                playable = await self._with_playable_url(exact)
+                if playable is None:
+                    continue
+                resolved.append(playable)
+                seen_ids.add(exact.id)
+                break
+        return resolved
+
+    async def find_playable_recommendation_alternative(
+        self,
+        candidates: list[tuple[str, str | None]],
+        *,
+        exclude_track: TrackDTO | None = None,
+    ) -> TrackDTO | None:
+        """Choose a verified playable fallback for a generic recommendation.
+
+        When an LLM names a song version that is unavailable, the user has
+        not explicitly requested that exact song. We can therefore search the
+        named artist for another playable song instead of reporting a
+        copyright failure. For an artist-less candidate we only use its title
+        as a search query. This method never changes a session's search list.
+        """
+        for title, artist in candidates:
+            query = artist.strip() if artist and artist.strip() else title.strip()
+            if not query:
+                continue
+            try:
+                matches = await self._provider.search(query, limit=10)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "provider.search failed finding recommendation fallback: %s", exc
+                )
+                continue
+            for track in matches:
+                if exclude_track is not None and self._same_track_identity(
+                    track, exclude_track
+                ):
+                    continue
+                playable = await self._with_playable_url(track)
+                if playable is not None:
+                    return playable
+        return None
+
+    async def find_playable_alternative(
+        self, session_id: str, *, exclude_track: TrackDTO | None = None
+    ) -> TrackDTO | None:
+        """Find a playable replacement related to the current track.
+
+        This is a fallback for an unqualified ``换一首`` request when the LLM
+        suggested only unavailable songs. The current artist is used as the
+        provider query so a new, verified track can still be played without
+        exposing a failed recommendation to the user.
+        """
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            current = exclude_track
+            if current is None and state.queue_index is not None:
+                if 0 <= state.queue_index < len(state.queue):
+                    current = state.queue[state.queue_index]
+            if current is None:
+                return None
+
+            queries = [artist.strip() for artist in current.artists if artist.strip()]
+            for query in queries:
+                try:
+                    matches = await self._provider.search(query, limit=10)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "provider.search failed finding replacement track: %s", exc
+                    )
+                    continue
+                for track in matches:
+                    if self._same_track_identity(track, current):
+                        continue
+                    playable = await self._with_playable_url(track)
+                    if playable is not None:
+                        return playable
+        return None
+
+    async def _with_playable_url(self, track: TrackDTO) -> TrackDTO | None:
+        """Return ``track`` with a verified URL, or ``None`` if unavailable."""
+        url = track.playable_url
+        if not url:
+            try:
+                url = await self._provider.get_playable_url(track.id)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "provider.get_playable_url failed resolving recommendation: %s",
+                    exc,
+                )
+                return None
+        if not url:
+            logger.info(
+                "skip unplayable recommendation track_id=%s title=%r",
+                track.id,
+                track.name,
+            )
+            return None
+        return track.model_copy(update={"playable_url": url})
+
+    @staticmethod
+    def _same_track_identity(left: TrackDTO, right: TrackDTO) -> bool:
+        """Avoid replacing a song with another result for that same song."""
+        return left.name.strip().casefold() == right.name.strip().casefold()
+
+    async def play_recommendation(
+        self, session_id: str, track: TrackDTO
+    ) -> PlayResult:
+        """Play a resolved candidate or verify an unresolved recommendation.
+
+        An unresolved candidate only contains the text named by the LLM. It
+        is never treated as a playable track directly: we re-enter the normal
+        strict artist/title flow before the player can be started.
+        """
+        if track.id:
+            return await self.play_track(session_id, track)
+        artist = track.artists[0] if len(track.artists) == 1 else None
+        query = f"{artist}的{track.name}" if artist else track.name
+        return await self.play(
+            session_id,
+            query=query,
+            artist=artist,
+            track_name=track.name if artist else None,
+        )
 
     async def play(
         self,
@@ -324,6 +511,7 @@ class MusicService:
                     ),
                     None,
                 )
+
                 chosen = full_name_match or tracks[0]
                 return await self._play_track(state, chosen, rebuild_queue=True)
 
@@ -346,6 +534,13 @@ class MusicService:
                 reply="请先告诉我你想听什么，比如「搜索周杰伦」或「播放晴天」。",
                 playback=self.snapshot(state),
             )
+
+    async def play_track(self, session_id: str, track: TrackDTO) -> PlayResult:
+        """Play a previously selected track (used by confirmation flows)."""
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            state.search_results = [track]
+            return await self._play_track(state, track, rebuild_queue=True)
 
     async def pause(self, session_id: str) -> PlayResult:
         state, lock = await self._state_for(session_id)
@@ -571,6 +766,7 @@ class MusicService:
         return PlayResult(
             reply=f"正在播放：{self._track_label(track)}",
             playback=self.snapshot(state),
+            played_track=track,
         )
 
     @staticmethod

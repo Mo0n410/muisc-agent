@@ -207,3 +207,19 @@ def test_delete_by_value_nonexistent_returns_zero(temp_db_path: Path) -> None:
     db.initialize()
     repo = PreferenceRepository(db)
     assert repo.delete_by_value("u1", "不存在") == 0
+
+
+def test_playback_history_is_user_and_session_scoped(temp_db_path: Path) -> None:
+    from app.repositories.playback_history_repository import PlaybackHistoryRepository
+    from app.schemas import TrackDTO
+
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PlaybackHistoryRepository(db)
+    track = TrackDTO(id="t1", name="晴天", artists=["周杰伦"], source="mock")
+    repo.add("u1", "s1", track)
+    repo.add("u2", "s2", track)
+
+    assert repo.recent_for_user("u1")[0]["track_name"] == "晴天"
+    assert repo.recent_for_user("u1", session_id="s2") == []
+    assert repo.recent_for_user("u2")[0]["session_id"] == "s2"
