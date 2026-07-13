@@ -33,6 +33,15 @@ class VoiceASRFailure(VoiceError):
     """FunASR SenseVoiceSmall could not transcribe the speech clip."""
 
 
+class VoiceTTSFailure(VoiceError):
+    """Qwen3-TTS (or any TTS adapter) failed to synthesize the reply.
+
+    Distinct from ``VoiceASRFailure`` so the CLI can render a
+    separate, friendly user-facing message ("TTS 合成失败") without
+    confusing the two stages.
+    """
+
+
 class NoSpeechDetected(VoiceError):
     """VAD found no speech in the captured audio. The CLI uses this to
     exit with a non-error status code (no transcript to report)."""

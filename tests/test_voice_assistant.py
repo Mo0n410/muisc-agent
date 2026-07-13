@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import builtins
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -38,6 +39,36 @@ def _run_main_in_isolated_loop(main_fn: Callable[..., int], argv) -> int:
         loop.close()
 
 # ---------------------------------------------------------------- helpers
+
+
+class _FakeTTS:
+    """Fake TTS synthesizer that writes a dummy wav and returns 0.001s."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def synthesize(self, text: str, output_path) -> float:
+        self.calls.append(text)
+        import struct
+        import wave
+        path = Path(output_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(path), "wb") as f:
+            f.setnchannels(1)
+            f.setsampwidth(2)
+            f.setframerate(24000)
+            f.writeframes(struct.pack("<100h", *([0] * 100)))
+        return 0.001
+
+
+class _FakeAudioPlayer:
+    """Fake audio player that records play_wav calls."""
+
+    def __init__(self) -> None:
+        self.played: list[Path] = []
+
+    def play_wav(self, path) -> None:
+        self.played.append(Path(path))
 
 
 class _FakeRuntime:
@@ -81,6 +112,15 @@ class _FakeRuntime:
         self.provider = MagicMock()
         self.player = MagicMock()
         self.music_service = MagicMock()
+        self.music_service.snapshot_dto = AsyncMock(
+            return_value=MagicMock(status="idle", volume=60)
+        )
+        self.music_service.set_volume = AsyncMock()
+        # Injected TTS + audio player so _run_assistant does not try
+        # to construct the real Qwen3TTSSynthesizer (which would
+        # download a model).
+        self.tts_synthesizer = _FakeTTS()
+        self.audio_player = _FakeAudioPlayer()
 
 
 def _build_pipeline_with(recognizer_text: str) -> Any:

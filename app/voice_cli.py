@@ -24,9 +24,11 @@ import argparse
 import asyncio
 import logging
 import re
+import tempfile
 import uuid
 from collections.abc import Awaitable, Callable
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from app.cli_format import format_playback_state
 from app.config import Settings, get_settings
@@ -300,6 +302,8 @@ async def _run_assistant(
     user_id: str,
     session_id: str,
     input_reader: Callable[[], Awaitable[str]] | None = None,
+    tts_synthesizer: Any | None = None,
+    audio_player: Any | None = None,
 ) -> int:
     """Push-to-talk loop that drives the orchestrator.
 
@@ -336,6 +340,27 @@ async def _run_assistant(
         print(f"语音助手启动失败：{exc}")
         return EXIT_STARTUP_ERROR
 
+    # TTS adapter + local WAV player. These are injected so the test
+    # suite can swap them out with fakes; the defaults are the
+    # production implementations.
+    # Allow the runtime to carry a pre-injected TTS / audio player
+    # (used by tests). If absent, build the real production adapters.
+    if tts_synthesizer is None:
+        tts_synthesizer = getattr(runtime, "tts_synthesizer", None)
+    if audio_player is None:
+        audio_player = getattr(runtime, "audio_player", None)
+    if tts_synthesizer is None or audio_player is None:
+        from app.voice.audio_player import VoiceAudioPlayer  # noqa: WPS433
+        from app.voice.tts import SherpaOnnxTTSSynthesizer  # noqa: WPS433
+        if tts_synthesizer is None:
+            tts_synthesizer = SherpaOnnxTTSSynthesizer(
+                model_name=settings.voice_tts_model,
+                speaker_id=settings.voice_tts_speaker_id,
+                speed=settings.voice_tts_speed,
+            )
+        if audio_player is None:
+            audio_player = VoiceAudioPlayer()
+
     print("语音音乐助手已启动")
     print(f"user_id = {user_id}")
     print(f"session_id = {session_id}")
@@ -359,7 +384,13 @@ async def _run_assistant(
             if not text:
                 # Bare Enter: record one utterance.
                 await _assistant_turn(
-                    pipeline, runtime, settings, user_id, session_id
+                    pipeline,
+                    runtime,
+                    settings,
+                    user_id,
+                    session_id,
+                    tts_synthesizer=tts_synthesizer,
+                    audio_player=audio_player,
                 )
                 continue
             if text in ("/help", "?", "？"):
@@ -423,6 +454,8 @@ async def _assistant_turn(
     settings: Settings,
     user_id: str,
     session_id: str,
+    tts_synthesizer: Any,
+    audio_player: Any,
 ) -> None:
     """One push-to-talk iteration. Always returns normally; per-turn
     errors are turned into a printed line.
@@ -462,6 +495,102 @@ async def _assistant_turn(
         return
 
     print(f"助手> {response.reply}")
+
+    # TTS + ducking. The reply is short-circuited silently if it is
+    # empty; otherwise we always try to speak it, and we never let a
+    # TTS / playback failure take the loop down.
+    if not (response.reply or "").strip():
+        return
+    await _speak_reply(
+        response_reply=response.reply,
+        runtime=runtime,
+        session_id=session_id,
+        settings=settings,
+        tts_synthesizer=tts_synthesizer,
+        audio_player=audio_player,
+    )
+
+
+async def _speak_reply(
+    *,
+    response_reply: str,
+    runtime,
+    session_id: str,
+    settings: Settings,
+    tts_synthesizer: Any,
+    audio_player: Any,
+) -> None:
+    """Synthesise ``response_reply`` to a temporary wav and play it.
+
+    Volume ducking is applied around the playback window: the music
+    background volume is dropped to ``settings.voice_ducking_volume``
+    (capped at the current volume) while the TTS clip plays, and
+    restored to the original value once it finishes. The volume
+    restore is in a ``finally`` so a TTS or playback error does not
+    leave the user with a permanently low volume.
+
+    Bluetooth headsets (eg AirPods) need a brief pause after
+    ``play_wav`` returns so their internal sample-rate / routing
+    state can settle before MPV resumes at the previous level. The
+    pause is also taken in the ``finally`` block (before
+    ``set_volume``) so it always executes.
+    """
+    from app.voice.errors import VoiceTTSFailure  # noqa: WPS433
+
+    music = runtime.orchestrator.music_service
+    original_volume: int | None = None
+    ducked = False
+    snapshot = None
+    try:
+        snapshot = await music.snapshot_dto(session_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("ducking snapshot failed: %s", exc)
+    if snapshot is not None and snapshot.status == "playing":
+        original_volume = snapshot.volume
+        target = min(snapshot.volume, settings.voice_ducking_volume)
+        if target < snapshot.volume:
+            try:
+                await music.set_volume(session_id, target)
+                ducked = True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("ducking set_volume failed: %s", exc)
+
+    try:
+        with tempfile.TemporaryDirectory(prefix="ma-tts-") as tmp:
+            tts_wav = Path(tmp) / "reply.wav"
+            try:
+                tts_synthesizer.synthesize(response_reply, tts_wav)
+            except VoiceTTSFailure as exc:
+                print(f"TTS 合成失败：{exc}")
+                return
+            except Exception as exc:  # noqa: BLE001
+                print(f"TTS 合成异常：{exc}")
+                return
+            try:
+                audio_player.play_wav(tts_wav)
+            except Exception as exc:  # noqa: BLE001
+                print(f"播放 TTS 失败：{exc}")
+                return
+    finally:
+        # 1. Give Bluetooth audio devices a moment to reset their
+        # internal sample-rate / routing state before we restore
+        # MPV's level. The delay runs even if synthesis / playback
+        # failed so a stale low volume does not leak across turns.
+        try:
+            delay = float(settings.voice_bluetooth_restore_delay or 0.0)
+        except Exception:  # noqa: BLE001
+            delay = 0.0
+        if delay > 0:
+            try:
+                await asyncio.sleep(delay)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("bluetooth restore sleep failed: %s", exc)
+        # 2. Restore the original music background volume.
+        if ducked and original_volume is not None:
+            try:
+                await music.set_volume(session_id, original_volume)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("ducking restore failed: %s", exc)
 
 
 # ---------------------------------------------------------------- main

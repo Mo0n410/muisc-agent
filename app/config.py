@@ -46,6 +46,20 @@ class Settings(BaseSettings):
     voice_asr_device: str = Field(default="cpu")
     voice_language: str = Field(default="zh")
     voice_vad_padding_ms: int = Field(default=200, ge=0, le=2000)
+    # Phase 2 batch 8: sherpa-onnx MeloTTS 44.1kHz. ``voice_tts_model``
+    # is the *directory* under the model cache (the loader combines
+    # ``model.onnx``, ``tokens.txt`` and the rule FSTs). speaker_id
+    # is the MeloTTS speaker index (0 = mixed zh+en default).
+    voice_tts_model: str = Field(default="vits-melo-tts-zh_en")
+    voice_tts_speaker_id: int = Field(default=0, ge=0, le=10)
+    voice_tts_speed: float = Field(default=1.0, gt=0.0, le=3.0)
+    voice_ducking_volume: int = Field(default=20, ge=0, le=100)
+    # Pause after VoiceAudioPlayer.play_wav returns so a Bluetooth
+    # audio device has time to reset its internal sample-rate /
+    # routing state before MPV resumes at the original volume. The
+    # delay is taken inside the ``finally`` block so it always
+    # executes, even if the TTS or playback step raised.
+    voice_bluetooth_restore_delay: float = Field(default=0.3, ge=0.0, le=5.0)
 
     def database_absolute_path(self) -> Path:
         path = Path(self.database_path)

@@ -35,6 +35,8 @@ voice = [
     "torchaudio==2.11.0",
     "funasr==1.3.14",
     "modelscope==1.38.1",
+    # Phase 2 assistant replies: Sherpa-Onnx MeloTTS.
+    "sherpa-onnx",
 ]
 
 [tool.setuptools.packages.find]
