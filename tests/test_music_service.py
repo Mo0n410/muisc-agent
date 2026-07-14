@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import AsyncMock
+
 import pytest
 
 from app.music.mock_provider import MockMusicProvider
@@ -156,6 +158,32 @@ async def test_playable_url_missing_returns_friendly_message() -> None:
     assert "不可播放" in result.reply
     snap = await svc.snapshot_dto("s1")
     assert snap.status != STATUS_PLAYING
+
+
+@pytest.mark.asyncio
+async def test_curated_recommendation_tracks_verify_urls_and_skip_session_referents() -> None:
+    provider = MockMusicProvider(playable_url="http://example/audio.mp3")
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            TrackDTO(id="1", name="已经听过", artists=["甲"]),
+            TrackDTO(id="2", name="新歌", artists=["乙"]),
+            TrackDTO(id="3", name="另一首", artists=["丙"]),
+        ]
+    )
+    provider.get_playable_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://example/audio.mp3"
+    )
+    service = MusicService(provider=provider, player=FakePlayer())
+
+    tracks = await service.curated_recommendation_tracks(
+        "华语",
+        limit=2,
+        exclude_tracks=[TrackDTO(id="old", name="已经听过", artists=["甲"])],
+    )
+
+    assert [track.name for track in tracks] == ["新歌", "另一首"]
+    provider.recommendation_candidates.assert_awaited_once_with("华语", limit=12)
+    assert all(track.playable_url for track in tracks)
 
 
 # ----------------------------------------------------- now_playing paused vs idle

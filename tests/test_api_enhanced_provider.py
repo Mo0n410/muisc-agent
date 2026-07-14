@@ -56,6 +56,19 @@ SONG_URL_PAYLOAD = {
     ],
 }
 
+TOPLIST_PAYLOAD = {
+    "code": 200,
+    "list": [
+        {"id": 3778678, "name": "热歌榜"},
+        {"id": 3779629, "name": "新歌榜"},
+    ],
+}
+
+PLAYLIST_TRACKS_PAYLOAD = {
+    "code": 200,
+    "songs": CLOUDSEARCH_PAYLOAD["result"]["songs"],
+}
+
 
 @pytest.fixture
 async def provider():
@@ -133,6 +146,45 @@ async def test_get_playable_url_returns_url(provider: ApiEnhancedMusicProvider) 
     assert route.called
     assert route.calls[0].request.headers["x-apicache-bypass"] == "1"
     assert url == "http://m802.music.126.net/example/sample.mp3"
+
+
+@pytest.mark.asyncio
+async def test_recommendation_candidates_use_hot_chart_and_bypass_post_cache(
+    provider: ApiEnhancedMusicProvider,
+) -> None:
+    with respx.mock(base_url="http://api.test") as router:
+        toplist = router.post("/toplist").mock(
+            return_value=Response(200, json=TOPLIST_PAYLOAD)
+        )
+        tracks = router.post("/playlist/track/all").mock(
+            return_value=Response(200, json=PLAYLIST_TRACKS_PAYLOAD)
+        )
+        result = await provider.recommendation_candidates(None, limit=2)
+
+    assert [track.name for track in result] == ["晴天", "稻香"]
+    assert toplist.calls[0].request.headers["x-apicache-bypass"] == "1"
+    assert tracks.calls[0].request.headers["x-apicache-bypass"] == "1"
+    assert tracks.calls[0].request.content == b'{"id":"3778678","limit":2,"offset":0}'
+
+
+@pytest.mark.asyncio
+async def test_recommendation_candidates_use_tagged_playlist(
+    provider: ApiEnhancedMusicProvider,
+) -> None:
+    playlist_payload = {"code": 200, "playlists": [{"id": 12345, "name": "华语精选"}]}
+    with respx.mock(base_url="http://api.test") as router:
+        playlists = router.post("/top/playlist").mock(
+            return_value=Response(200, json=playlist_payload)
+        )
+        tracks = router.post("/playlist/track/all").mock(
+            return_value=Response(200, json=PLAYLIST_TRACKS_PAYLOAD)
+        )
+        result = await provider.recommendation_candidates("华语", limit=2)
+
+    assert [track.id for track in result] == ["210049", "210050"]
+    assert playlists.calls[0].request.headers["x-apicache-bypass"] == "1"
+    assert b'"cat":"\xe5\x8d\x8e\xe8\xaf\xad"' in playlists.calls[0].request.content
+    assert b'"id":"12345"' in tracks.calls[0].request.content
 
 
 @pytest.mark.asyncio

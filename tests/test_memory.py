@@ -153,6 +153,66 @@ def test_delete_by_value_exact_match_only(temp_db_path: Path) -> None:
     assert remaining_values == ["周杰伦现场版", "最喜欢周杰伦"]
 
 
+def test_delete_legacy_compound_value_repairs_only_known_bad_tails(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "genre", "民谣，给我", "like")
+    repo.upsert("u1", "genre", "民谣，推荐一首歌", "like")
+    repo.upsert("u1", "artist", "周杰伦现场版", "like")
+
+    assert repo.delete_exact_or_legacy_compound_value("u1", "民谣") == 2
+    assert [row["value"] for row in repo.list_for_user("u1")] == ["周杰伦现场版"]
+    assert repo.delete_exact_or_legacy_compound_value("u1", "周杰伦") == 0
+    assert [row["value"] for row in repo.list_for_user("u1")] == ["周杰伦现场版"]
+
+
+def test_list_for_user_repairs_legacy_spoken_genre_without_touching_names(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    db.execute(
+        "INSERT INTO preferences (user_id, kind, value, sentiment, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            "u1",
+            "genre",
+            "点摇滚",
+            "like",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    repo.upsert("u1", "artist", "一点周杰伦", "like")
+
+    assert repo.list_for_user("u1") == [
+        {"kind": "artist", "value": "一点周杰伦", "sentiment": "like"},
+        {"kind": "genre", "value": "摇滚", "sentiment": "like"},
+    ]
+    assert [row["value"] for row in db.fetchall("SELECT value FROM preferences ORDER BY id")] == [
+        "摇滚",
+        "一点周杰伦",
+    ]
+
+
+def test_list_for_user_repairs_legacy_genre_recommendation_tail(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "genre", "民谣，给我推荐一首", "like")
+    repo.upsert("u1", "genre", "民谣，给我推荐几首", "like")
+
+    assert repo.list_for_user("u1") == [
+        {"kind": "genre", "value": "民谣", "sentiment": "like"}
+    ]
+
+
 def test_delete_by_value_isolates_per_user(temp_db_path: Path) -> None:
     db = Database(temp_db_path)
     db.initialize()

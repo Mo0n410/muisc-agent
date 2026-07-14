@@ -34,6 +34,26 @@ _ARTIST_PREFIX_MARKERS = (
     "和",
     "及",
 )
+_PLAYLIST_TAGS = (
+    "华语",
+    "欧美",
+    "日语",
+    "韩语",
+    "粤语",
+    "流行",
+    "摇滚",
+    "民谣",
+    "电子",
+    "舞曲",
+    "说唱",
+    "轻音乐",
+    "爵士",
+    "乡村",
+    "R&B/Soul",
+    "古典",
+    "民族",
+    "古风",
+)
 
 
 # Anchored at the start of the reply (optionally after a short ack
@@ -263,9 +283,6 @@ class Orchestrator:
                     value=intent.preference_value,
                     sentiment=intent.preference_sentiment,
                 )
-            reply, tracks, playback = await self._handle_chat(
-                user_id, session_id, clean_text, history
-            )
             # A model can mention a song while answering an explanation or a
             # general-knowledge question.  Only an *explicit music
             # recommendation request* may turn that text into local,
@@ -277,19 +294,43 @@ class Orchestrator:
                 # the same song in one session merely because the model
                 # repeats it. Keep explicit song requests outside this path
                 # untouched.
+                playback = await self._music.snapshot_dto(session_id)
                 current = playback.current_track
                 recent_tracks = list(self._recent_recommendations.get(session_id, []))
                 recent_tracks.extend(self._played_tracks_by_session.get(session_id, []))
-                reply, tracks = await self._capture_recommendation(
-                    session_id,
-                    reply,
-                    max_tracks=(
-                        1 if self._requests_single_recommendation(clean_text) else None
+                requested_count = self._requested_recommendation_count(clean_text)
+                target_count = requested_count or 1
+                category = self._recommendation_playlist_tag(
+                    clean_text,
+                    self._preferences.list_for_user(
+                        user_id, limit=self._max_preferences
                     ),
-                    min_tracks=self._requested_recommendation_count(clean_text),
+                )
+                tracks = await self._music.curated_recommendation_tracks(
+                    category,
+                    limit=target_count,
                     exclude_track=current,
                     exclude_tracks=recent_tracks,
-                    fallback_session_id=session_id,
+                )
+                playback = await self._music.snapshot_dto(session_id)
+                if tracks:
+                    reply = self._store_recommendation(session_id, tracks)
+                else:
+                    reply, _, _ = await self._handle_chat(
+                        user_id, session_id, clean_text, history
+                    )
+                    reply, tracks = await self._capture_recommendation(
+                        session_id,
+                        reply,
+                        max_tracks=target_count,
+                        min_tracks=requested_count,
+                        exclude_track=current,
+                        exclude_tracks=recent_tracks,
+                        fallback_session_id=session_id,
+                    )
+            else:
+                reply, tracks, playback = await self._handle_chat(
+                    user_id, session_id, clean_text, history
                 )
         else:
             reply = (
@@ -598,12 +639,16 @@ class Orchestrator:
                 return "暂时没有找到可播放的推荐歌曲，请稍后再试。", []
             tracks = [fallback]
 
-        self._pending_recommendations[session_id] = tracks
+        return self._store_recommendation(session_id, tracks), tracks
+
+    def _store_recommendation(self, session_id: str, tracks: list[TrackDTO]) -> str:
+        """Save verified recommendation state and build its local prompt."""
+        self._pending_recommendations[session_id] = list(tracks)
         self._recent_recommendations[session_id] = list(tracks)
         if len(tracks) == 1:
             track = tracks[0]
             artists = ", ".join(track.artists) or "未知歌手"
-            return f"我推荐《{track.name}》- {artists}，需要直接播放吗？", tracks
+            return f"我推荐《{track.name}》- {artists}，需要直接播放吗？"
         lines = [
             f"{index}. 《{track.name}》- {', '.join(track.artists) or '未知歌手'}"
             for index, track in enumerate(tracks, 1)
@@ -611,9 +656,32 @@ class Orchestrator:
         return (
             "我为你推荐以下歌曲：\n"
             + "\n".join(lines)
-            + "\n你想播放哪一首？例如说“播放第一首”。",
-            tracks,
+            + "\n你想播放哪一首？例如说“播放第一首”。"
         )
+
+    @staticmethod
+    def _recommendation_playlist_tag(
+        text: str, preferences: list[dict[str, str]]
+    ) -> str | None:
+        """Map explicit or saved listening style to a Netease playlist tag."""
+        normalized = re.sub(r"\s+", "", text).casefold()
+        if "中文" in normalized or "国语" in normalized:
+            return "华语"
+        for tag in _PLAYLIST_TAGS:
+            if tag.casefold() in normalized:
+                return tag
+        # An unqualified request intentionally uses the hot-song chart. Only
+        # consider durable likes when the user did not supply a fresh style.
+        for preference in preferences:
+            if preference.get("sentiment") != "like":
+                continue
+            value = str(preference.get("value") or "").casefold()
+            if "中文" in value or "国语" in value:
+                return "华语"
+            for tag in _PLAYLIST_TAGS:
+                if tag.casefold() in value:
+                    return tag
+        return None
 
     @staticmethod
     def _extract_recommendation_candidates(reply: str) -> list[tuple[str, str | None]]:
@@ -983,7 +1051,7 @@ class Orchestrator:
         if not intent.preference_value:
             return "请告诉我你想忘记哪项偏好。", []
         try:
-            deleted = self._preferences.delete_by_value(
+            deleted = self._preferences.delete_exact_or_legacy_compound_value(
                 user_id=user_id,
                 value=intent.preference_value,
             )

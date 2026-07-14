@@ -533,6 +533,29 @@ async def test_forget_preference_does_not_touch_other_users(temp_db_path: Path) 
 
 
 @pytest.mark.asyncio
+async def test_forget_preference_repairs_legacy_compound_values_and_local_query(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, llm = _build_orchestrator(db)
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "genre", "民谣，给我", "like")
+    repo.upsert("u1", "genre", "民谣，推荐一首歌", "like")
+    repo.upsert("u1", "artist", "周杰伦", "like")
+
+    forgotten = await orch.handle("u1", "s1", "忘记我喜欢民谣")
+    assert forgotten.intent.type == IntentType.FORGET_PREFERENCE
+    assert forgotten.reply == "好的，已经忘记你关于民谣的偏好。"
+
+    recalled = await orch.handle("u1", "s1", "我喜欢什么")
+    assert recalled.intent.type == IntentType.SHOW_PREFERENCES
+    assert recalled.reply == "我记住的音乐偏好：\n喜欢：周杰伦"
+    assert llm.calls == []
+    assert all(action[0] != "play" for action in player.actions)
+
+
+@pytest.mark.asyncio
 async def test_forget_preference_empty_value_asks_for_value(temp_db_path: Path) -> None:
     db = Database(temp_db_path)
     db.initialize()
@@ -1745,3 +1768,63 @@ async def test_new_search_replaces_recent_recommendation_ordinal_context(
     assert selected.playback.current_track is not None
     assert selected.playback.current_track.name == "十年"
     assert [action[0] for action in player.actions].count("play") == 1
+
+
+@pytest.mark.asyncio
+async def test_tagged_recommendation_prefers_curated_tracks_over_llm(
+    temp_db_path: Path,
+) -> None:
+    """A style request uses local curated candidates before Gemini text."""
+    from unittest.mock import AsyncMock
+
+    from app.schemas import TrackDTO
+
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, llm = _build_orchestrator(db, llm=FakeChatLLM("我推荐《别的歌》。"))
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            TrackDTO(id="curated-1", name="华语精选", artists=["歌手甲"]),
+        ]
+    )
+    provider.get_playable_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://example/audio.mp3"
+    )
+
+    response = await orch.handle("u1", "s1", "推荐一首华语流行音乐")
+
+    assert response.reply == "我推荐《华语精选》- 歌手甲，需要直接播放吗？"
+    assert [track.name for track in response.tracks] == ["华语精选"]
+    provider.recommendation_candidates.assert_awaited_once_with("华语", limit=12)
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_compound_durable_preference_saves_then_recommends_from_its_tag(
+    temp_db_path: Path,
+) -> None:
+    """“我平时喜欢听民谣，推荐一首歌” completes both local actions."""
+    from unittest.mock import AsyncMock
+
+    from app.schemas import TrackDTO
+
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, llm = _build_orchestrator(db, llm=FakeChatLLM("不应调用"))
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[TrackDTO(id="folk-1", name="民谣候选", artists=["歌手乙"])]
+    )
+    provider.get_playable_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://example/audio.mp3"
+    )
+
+    response = await orch.handle("u1", "s1", "我平时喜欢听民谣，推荐一首歌")
+
+    assert response.reply == "我推荐《民谣候选》- 歌手乙，需要直接播放吗？"
+    provider.recommendation_candidates.assert_awaited_once_with("民谣", limit=12)
+    assert llm.calls == []
+    assert db.fetchone(
+        "SELECT value FROM preferences WHERE user_id = ? AND value = ?", ("u1", "民谣")
+    )

@@ -205,6 +205,53 @@ class MusicService:
                 break
         return resolved
 
+    async def curated_recommendation_tracks(
+        self,
+        category: str | None,
+        *,
+        limit: int,
+        exclude_track: TrackDTO | None = None,
+        exclude_tracks: list[TrackDTO] | None = None,
+        exclude_artists: set[str] | None = None,
+    ) -> list[TrackDTO]:
+        """Resolve verified chart/playlist candidates for generic requests.
+
+        This deliberately leaves normal search state untouched. Curated
+        sources are only a recommendation input; each returned track still
+        needs an individual URL check before the assistant can offer it.
+        """
+        if limit <= 0:
+            return []
+        try:
+            candidates = await self._provider.recommendation_candidates(
+                category, limit=max(12, limit * 4)
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("provider curated recommendation lookup failed: %s", exc)
+            return []
+
+        filtered: list[TrackDTO] = []
+        seen_ids: set[str] = set()
+        excluded = ([exclude_track] if exclude_track is not None else []) + (
+            exclude_tracks or []
+        )
+        for track in candidates:
+            if not track.id or track.id in seen_ids:
+                continue
+            seen_ids.add(track.id)
+            if self._matches_any_excluded_track(track, None, excluded):
+                continue
+            if self._has_excluded_artist(track, exclude_artists):
+                continue
+            filtered.append(track)
+
+        # URL checks are independent network calls. Bound the fan-out so a
+        # large upstream playlist cannot turn one recommendation into a burst.
+        checked = await asyncio.gather(
+            *(self._with_playable_url(track) for track in filtered[:12])
+        )
+        return [track for track in checked if track is not None][:limit]
+
     async def find_playable_recommendation_alternatives(
         self,
         candidates: list[tuple[str, str | None]],

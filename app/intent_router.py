@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 
+from app.preference_normalization import is_genre_value, normalize_preference_value
 from app.schemas import Intent, IntentType
 
 _CN_ORDINALS = {
@@ -77,6 +78,7 @@ _PLAYBACK_STATS_KEYWORDS = (
 # temporary listening request is never mistaken for durable memory.
 _PREFERENCE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"^(?:你)?记得我喜欢什么(?:吗)?$"),
+    re.compile(r"^我喜欢什么(?:吗)?$"),
     re.compile(r"^(?:你)?记得我的偏好(?:是什么)?(?:吗)?$"),
     re.compile(r"^我的偏好(?:是什么)?(?:吗)?$"),
     re.compile(r"^我(?:保存的|记住的)偏好(?:是什么)?(?:吗)?$"),
@@ -145,13 +147,13 @@ _LIKE_PATTERNS = (
     ),
 )
 
-# A stable preference declaration can naturally be followed by a request in
-# the same utterance: "我平时喜欢听华语流行音乐，有什么合适的推荐吗？".
-# It remains a CHAT intent so the recommendation is still answered in this
-# turn, but it carries preference fields for the orchestrator to persist
-# before calling the LLM. Only durable self-descriptions are accepted here.
+# An explicit preference declaration can naturally be followed by a request
+# in the same utterance: "我喜欢听些民谣，给我推荐几首". It remains a CHAT
+# intent so the recommendation is still answered in this turn, but it carries
+# preference fields for the orchestrator to persist before calling the LLM.
 _COMPOUND_PREFERENCE_CUES = ("有什么", "推荐", "安利")
-_DURABLE_LIKE_PREFIX_PATTERNS = (
+_COMPOUND_LIKE_PREFIX_PATTERNS = (
+    re.compile(r"^我(?:喜欢听|喜欢|爱听)\s*(?P<value>.+)$"),
     re.compile(r"^我(?:一直|平时|通常)(?:喜欢听|喜欢|爱听)\s*(?P<value>.+)$"),
 )
 
@@ -410,7 +412,7 @@ def _extract_preference_value(
         if match is None:
             continue
         value = match.group("value")
-        cleaned = _strip_tail_punct(value).strip()
+        cleaned = normalize_preference_value(_strip_tail_punct(value))
         if not cleaned or _PUNCT_ONLY.match(cleaned):
             return None
         if _is_question_value(cleaned):
@@ -420,19 +422,18 @@ def _extract_preference_value(
 
 
 def _extract_compound_durable_like(text: str) -> str | None:
-    """Extract the durable clause before a same-turn recommendation request.
-
-    This deliberately accepts only ``我平时/一直/通常喜欢…`` forms. Regular
-    preference questions remain CHAT without fields, so they cannot pollute
-    persistent memory merely because they contain a question mark.
-    """
+    """Extract an explicit like clause before a same-turn recommendation."""
     cue_positions = [
         text.find(cue) for cue in _COMPOUND_PREFERENCE_CUES if text.find(cue) > 0
     ]
     if not cue_positions:
         return None
     prefix = text[: min(cue_positions)].rstrip("，,。；;：: \t\u3000")
-    return _extract_preference_value(prefix, _DURABLE_LIKE_PREFIX_PATTERNS)
+    # With "我平时喜欢民谣，给我推荐首歌", cutting at "推荐" leaves
+    # "我平时喜欢民谣，给我".  That final request bridge is not part of
+    # the durable preference and must not be persisted.
+    prefix = re.sub(r"(?:[，,。；;：:\s]*(?:给我|帮我|请|麻烦))\s*$", "", prefix)
+    return _extract_preference_value(prefix, _COMPOUND_LIKE_PREFIX_PATTERNS)
 
 
 def _extract_forget_value(text: str) -> str | None:
@@ -468,27 +469,7 @@ def _kind_from_text(value: str) -> str:
 
     This is intentionally conservative — when we cannot tell we return "general".
     """
-    genre_keywords = (
-        "摇滚",
-        "爵士",
-        "古典",
-        "流行",
-        "民谣",
-        "电子",
-        "嘻哈",
-        "说唱",
-        "蓝调",
-        "乡村",
-        "金属",
-        "朋克",
-        "R&B",
-        "r&b",
-        "jazz",
-        "rock",
-        "pop",
-    )
-    lowered = value.lower()
-    if any(g.lower() in lowered for g in genre_keywords):
+    if is_genre_value(value):
         return "genre"
     # heuristic: a real Chinese/English artist name is usually 2-4 chars; we don't
     # have a database here, so we let anything else default to "general".
@@ -523,6 +504,20 @@ class IntentRouter:
                 )
 
         # ---- Preference rules -----------------------------------------
+        # A durable preference may appear before a same-turn recommendation
+        # request. This check must precede the normal ``我平时喜欢…`` rule:
+        # otherwise the entire sentence is stored as a preference and the
+        # recommendation half is never dispatched.
+        compound_like = _extract_compound_durable_like(normalized)
+        if compound_like is not None:
+            return Intent(
+                type=IntentType.CHAT,
+                preference_kind=_kind_from_text(compound_like),
+                preference_value=compound_like,
+                preference_sentiment="like",
+                raw_text=text,
+            )
+
         # A preference statement must be an explicit assertion ("我喜欢 X")
         # or an explicit memory command ("记住我喜欢 X"). Anything that
         # smells like a question falls through to CHAT — we'd rather send
@@ -548,20 +543,6 @@ class IntentRouter:
                     preference_sentiment="like",
                     raw_text=text,
                 )
-
-        # A durable preference may appear before a same-turn recommendation
-        # question. Keep this as CHAT so the recommendation still happens;
-        # the orchestrator persists the attached fields only after it verifies
-        # this is actually a music recommendation request.
-        compound_like = _extract_compound_durable_like(normalized)
-        if compound_like is not None:
-            return Intent(
-                type=IntentType.CHAT,
-                preference_kind=_kind_from_text(compound_like),
-                preference_value=compound_like,
-                preference_sentiment="like",
-                raw_text=text,
-            )
 
         # 3) Volume control.
         volume_match = re.search(r"音量.*?(\d{1,3})", normalized)

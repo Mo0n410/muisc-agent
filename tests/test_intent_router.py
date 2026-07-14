@@ -168,8 +168,73 @@ def test_durable_preference_with_recommendation_stays_chat_but_carries_memory(
     assert intent.preference_kind == "genre"
 
 
+def test_durable_preference_with_direct_song_recommendation_stays_chat(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我平时喜欢听民谣，推荐一首歌")
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "民谣"
+    assert intent.preference_sentiment == "like"
+    assert intent.preference_kind == "genre"
+
+
+def test_durable_preference_with_request_bridge_stores_only_preference(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我平时喜欢民谣，给我推荐首歌")
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "民谣"
+    assert intent.preference_sentiment == "like"
+    assert intent.preference_kind == "genre"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_value"),
+    [
+        ("我平时喜欢听点摇滚，给我推荐一首", "摇滚"),
+        ("我喜欢听些民谣", "民谣"),
+        ("我通常爱听一点电子", "电子"),
+    ],
+)
+def test_spoken_genre_fillers_are_not_saved_as_preference_content(
+    router: IntentRouter, text: str, expected_value: str
+) -> None:
+    intent = router.route(text)
+    assert intent.preference_value == expected_value
+    assert intent.preference_kind == "genre"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我喜欢听些民谣，给我推荐几首",
+        "我喜欢听些民谣，给我推荐一首",
+    ],
+)
+def test_simple_like_with_same_turn_recommendation_stays_chat(
+    router: IntentRouter, text: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "民谣"
+    assert intent.preference_kind == "genre"
+
+
+def test_spoken_genre_normalization_does_not_change_artist_name(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我喜欢一点周杰伦")
+    assert intent.type == IntentType.REMEMBER_PREFERENCE
+    assert intent.preference_value == "一点周杰伦"
+
+
 def test_query_preferences_shortcut(router: IntentRouter) -> None:
     intent = router.route("查询喜好")
+    assert intent.type == IntentType.SHOW_PREFERENCES
+
+
+def test_query_preferences_what_do_i_like(router: IntentRouter) -> None:
+    intent = router.route("我喜欢什么")
     assert intent.type == IntentType.SHOW_PREFERENCES
 
 
@@ -186,7 +251,6 @@ def test_chat_falls_through(router: IntentRouter) -> None:
     [
         "你还记得我喜欢谁吗",
         "我喜欢谁",
-        "我喜欢什么",
         "你知道我喜欢谁吗",
         "还记得我不喜欢什么吗",
         "我之前说过喜欢谁",
