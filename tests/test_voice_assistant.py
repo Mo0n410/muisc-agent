@@ -304,6 +304,70 @@ def test_assistant_builds_application_runtime_once(
     assert len(build_runtime_calls) == 1
 
 
+def test_assistant_typed_text_uses_shared_orchestrator_without_recording(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Text entered at the voice prompt bypasses capture/ASR but uses the
+    same runtime, user and session as a recognised utterance would.
+    """
+    from app import voice_cli as vc_mod
+
+    runtime = _FakeRuntime()
+
+    class _NoCapturePipeline:
+        async def capture_and_transcribe(self, duration_seconds: float) -> Any:
+            raise AssertionError("typed text must not start microphone capture")
+
+    monkeypatch.setattr(vc_mod, "_build_pipeline", lambda settings: _NoCapturePipeline())
+    monkeypatch.setattr(
+        vc_mod, "build_application_runtime", AsyncMock(return_value=runtime)
+    )
+    inputs = iter(["播放晴天。", "/quit"])
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(inputs))
+
+    _run_main_in_isolated_loop(
+        vc_mod.main,
+        (["--assistant", "--user-id", "u1", "--session-id", "sess-x"],),
+    )
+
+    runtime.orchestrator.handle.assert_awaited_once_with("u1", "sess-x", "播放晴天。")
+    assert runtime.tts_synthesizer.calls == ["好的，了解到你喜欢周杰伦。"]
+    out = capsys.readouterr().out
+    assert "助手> 好的，了解到你喜欢周杰伦。" in out
+    assert "采集/识别 0.000s" in out
+
+
+def test_assistant_voice_and_typed_text_share_the_same_session(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A spoken recommendation and typed confirmation must preserve one
+    session, so pending actions and conversation context cannot be lost.
+    """
+    from app import voice_cli as vc_mod
+
+    runtime = _FakeRuntime()
+    monkeypatch.setattr(
+        vc_mod, "_build_pipeline", lambda settings: _build_pipeline_with("给我推荐首歌。")
+    )
+    monkeypatch.setattr(
+        vc_mod, "build_application_runtime", AsyncMock(return_value=runtime)
+    )
+    monkeypatch.setattr(vc_mod, "PRE_RECORD_DELAY_SECONDS", 0.0)
+    inputs = iter(["", "需要", "/quit"])
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(inputs))
+
+    _run_main_in_isolated_loop(
+        vc_mod.main,
+        (["--assistant", "--user-id", "u1", "--session-id", "sess-x"],),
+    )
+
+    assert runtime.orchestrator.handle.await_args_list == [
+        (("u1", "sess-x", "给我推荐首歌"), {}),
+        (("u1", "sess-x", "需要"), {}),
+    ]
+    assert "识别结果：给我推荐首歌。" in capsys.readouterr().out
+
+
 def test_assistant_passes_normalized_transcript_to_orchestrator(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -739,3 +803,44 @@ def test_strict_mode_rejection_propagates_through_voice_cli(
     # The Runtime is closed exactly once at session end, regardless of
     # how many turns were recorded.
     assert runtime.close.await_count == 1
+
+
+def test_assistant_speaks_compact_text_but_prints_full_reply(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Long visual result lists stay available in the terminal but are not
+    read item-by-item by TTS.
+    """
+    from app import voice_cli as vc_mod
+
+    runtime = _FakeRuntime()
+    runtime.orchestrator.handle = AsyncMock(
+        return_value=MagicMock(
+            reply=(
+                "我为你推荐以下歌曲：\n"
+                "1. 《慢慢喜欢你》- 莫文蔚\n"
+                "2. 《消愁》- 毛不易\n"
+                "3. 《Love Story》- Taylor Swift\n"
+                "你想播放哪一首？例如说“播放第一首”。"
+            ),
+            intent=MagicMock(),
+            tracks=[],
+            playback=None,
+        )
+    )
+    monkeypatch.setattr(
+        vc_mod, "_build_pipeline", lambda settings: _build_pipeline_with("推荐几首歌")
+    )
+    monkeypatch.setattr(
+        vc_mod, "build_application_runtime", AsyncMock(return_value=runtime)
+    )
+    monkeypatch.setattr(vc_mod, "PRE_RECORD_DELAY_SECONDS", 0.0)
+    inputs = iter(["", "/quit"])
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(inputs))
+
+    _run_main_in_isolated_loop(vc_mod.main, (["--assistant"],))
+
+    assert runtime.tts_synthesizer.calls == ["为你推荐 3 首歌，请说播放第几首。"]
+    out = capsys.readouterr().out
+    assert "1. 《慢慢喜欢你》- 莫文蔚" in out
+    assert "3. 《Love Story》- Taylor Swift" in out

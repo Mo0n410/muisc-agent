@@ -40,10 +40,21 @@ class Settings(BaseSettings):
     voice_capture_sample_rate: int = Field(default=24000, gt=0)
     voice_asr_sample_rate: int = Field(default=16000, gt=0)
     voice_channels: int = Field(default=1, ge=1)
-    # Push-to-talk is currently single-shot (VAD runs after capture), so a
-    # shorter default directly reduces the wait before ASR begins. Longer
-    # utterances can still opt in through VOICE_RECORD_SECONDS / --duration.
-    voice_record_seconds: float = Field(default=2.0, gt=0, le=60)
+    # Push-to-talk capture uses local endpoint detection: recording begins
+    # immediately, waits for speech, and ends after a short trailing silence.
+    # This is a safety cap rather than a fixed recording window.
+    voice_record_seconds: float = Field(default=12.0, gt=0, le=60)
+    voice_endpoint_start_timeout_seconds: float = Field(default=6.0, gt=0, le=60)
+    voice_endpoint_silence_seconds: float = Field(default=0.8, gt=0, le=5)
+    voice_endpoint_min_speech_seconds: float = Field(default=0.2, ge=0, le=5)
+    voice_endpoint_energy_threshold: float = Field(default=0.008, gt=0, le=1)
+    voice_endpoint_chunk_ms: int = Field(default=50, ge=10, le=500)
+    voice_endpoint_preroll_ms: int = Field(default=150, ge=0, le=1000)
+    # Keep each microphone utterance as a WAV for local inspection. This is
+    # intentionally separate from temporary VAD/ASR files, which are removed
+    # after each turn.
+    voice_save_recordings: bool = Field(default=True)
+    voice_recordings_dir: str = Field(default="./data/voice-recordings")
     voice_vad_model: str = Field(default="fsmn-vad")
     voice_asr_model: str = Field(default="iic/SenseVoiceSmall")
     voice_asr_device: str = Field(default="cpu")
@@ -56,6 +67,9 @@ class Settings(BaseSettings):
     voice_tts_model: str = Field(default="vits-melo-tts-zh_en")
     voice_tts_speaker_id: int = Field(default=0, ge=0, le=10)
     voice_tts_speed: float = Field(default=1.0, gt=0.0, le=3.0)
+    # Maximum characters sent to TTS per reply. The terminal retains the full
+    # response; this cap applies only to spoken output.
+    voice_tts_max_chars: int = Field(default=60, ge=20, le=300)
     voice_ducking_volume: int = Field(default=20, ge=0, le=100)
     # Pause after VoiceAudioPlayer.play_wav returns so a Bluetooth
     # audio device has time to reset its internal sample-rate /

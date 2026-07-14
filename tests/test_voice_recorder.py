@@ -8,17 +8,17 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 
-from app.voice.errors import (
-    VoiceDependencyError,
-    VoiceDeviceError,
-    VoiceRecordingError,
-)
+from app.voice.errors import VoiceDependencyError, VoiceDeviceError, VoiceRecordingError
 from app.voice.recorder import SoundDeviceRecorder
 
 
-def _install_sd(monkeypatch: pytest.MonkeyPatch, *, check_raises: Exception | None = None,
-                rec_returns: np.ndarray | None = None,
-                rec_raises: Exception | None = None) -> MagicMock:
+def _install_sd(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    check_raises: Exception | None = None,
+    rec_returns: np.ndarray | None = None,
+    rec_raises: Exception | None = None,
+) -> MagicMock:
     """Patch sys.modules with a fake ``sounddevice`` module."""
     fake_sd = MagicMock(name="sounddevice")
     if check_raises is not None:
@@ -26,7 +26,9 @@ def _install_sd(monkeypatch: pytest.MonkeyPatch, *, check_raises: Exception | No
     if rec_raises is not None:
         fake_sd.rec.side_effect = rec_raises
     else:
-        fake_sd.rec.return_value = rec_returns if rec_returns is not None else np.zeros((1, 0), dtype=np.float32)
+        fake_sd.rec.return_value = (
+            rec_returns if rec_returns is not None else np.zeros((1, 0), dtype=np.float32)
+        )
     fake_sd.wait.return_value = None
     monkeypatch.setitem(__import__("sys").modules, "sounddevice", fake_sd)
     return fake_sd
@@ -81,6 +83,7 @@ async def test_record_rejects_empty(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_missing_sounddevice_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
     """If sounddevice is not importable, recording raises VoiceDependencyError."""
     import sys
+
     monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
 
     real_import = __import__
@@ -94,6 +97,90 @@ def test_missing_sounddevice_dependency(monkeypatch: pytest.MonkeyPatch) -> None
     recorder = SoundDeviceRecorder(sample_rate=24000, channels=1)
     with pytest.raises(VoiceDependencyError):
         asyncio.run(recorder.record(0.5))
+
+
+# ---------------------------------------------------------- endpointed capture
+
+
+class _FakeInputStream:
+    def __init__(self, blocks: list[np.ndarray]) -> None:
+        self._blocks = iter(blocks)
+        self.read_sizes: list[int] = []
+
+    def __enter__(self) -> _FakeInputStream:
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        return None
+
+    def read(self, frames: int) -> tuple[np.ndarray, bool]:
+        self.read_sizes.append(frames)
+        return next(self._blocks), False
+
+
+@pytest.mark.asyncio
+async def test_endpoint_capture_starts_on_speech_and_stops_after_silence(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Leading silence is discarded; trailing silence ends the utterance."""
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1200  # 50 ms at 24 kHz
+    stream = _FakeInputStream(
+        [
+            np.zeros((frames, 1), dtype=np.float32),
+            np.full((frames, 1), 0.05, dtype=np.float32),
+            np.full((frames, 1), 0.05, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+        ]
+    )
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+
+    recorder = SoundDeviceRecorder(sample_rate=24000, channels=1)
+    buffer = await recorder.record_until_silence(
+        max_duration_seconds=2.0,
+        start_timeout_seconds=1.0,
+        silence_seconds=0.1,
+        min_speech_seconds=0.1,
+        energy_threshold=0.01,
+        chunk_ms=50,
+        preroll_ms=150,
+    )
+
+    assert buffer.samples.shape == (frames * 5,)
+    assert buffer.samples[:frames].mean() == pytest.approx(0.0)
+    assert buffer.samples[frames : frames * 2].mean() == pytest.approx(0.05)
+    assert buffer.samples[-frames:].mean() == pytest.approx(0.0)
+    fake_sd.InputStream.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_endpoint_capture_returns_quiet_input_when_speech_never_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1200
+    stream = _FakeInputStream(
+        [
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+        ]
+    )
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+
+    recorder = SoundDeviceRecorder(sample_rate=24000, channels=1)
+    buffer = await recorder.record_until_silence(
+        max_duration_seconds=1.0,
+        start_timeout_seconds=0.1,
+        silence_seconds=0.1,
+        min_speech_seconds=0.05,
+        energy_threshold=0.01,
+        chunk_ms=50,
+        preroll_ms=150,
+    )
+
+    assert buffer.samples.shape == (frames * 2,)
+    assert np.all(buffer.samples == 0)
 
 
 # ---------------------------------------------------------------- shape handling
@@ -218,9 +305,7 @@ async def test_int32_pcm_boundary_stays_in_minus_one_one(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fake_sd = _install_sd(monkeypatch)
-    raw = np.array(
-        [[-2_147_483_648], [0], [2_147_483_647]], dtype=np.int32
-    )
+    raw = np.array([[-2_147_483_648], [0], [2_147_483_647]], dtype=np.int32)
     fake_sd.rec.return_value = raw
 
     recorder = SoundDeviceRecorder(sample_rate=24000, channels=1)

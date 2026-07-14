@@ -923,3 +923,41 @@ async def test_search_index_play_passes_the_selected_track_url_to_player() -> No
         "http://example/audio/mock-2.mp3",
         "http://example/audio/mock-5.mp3",
     ]
+
+@pytest.mark.asyncio
+async def test_voice_reply_temporarily_pauses_then_resumes_started_track(
+    service: MusicService,
+) -> None:
+    """Voice acknowledgement coordination is internal: it pauses/resumes the
+    player without returning a user-visible pause response or losing state.
+    """
+    await service.search("s1", "周杰伦", limit=10)
+    await service.play("s1", index=0)
+
+    assert await service.pause_for_voice_reply("s1") is True
+    paused = await service.snapshot_dto("s1")
+    assert paused.status == STATUS_PAUSED
+
+    assert await service.resume_after_voice_reply("s1") is True
+    resumed = await service.snapshot_dto("s1")
+    assert resumed.status == STATUS_PLAYING
+
+    player = service._player  # noqa: SLF001 - assert low-level sequence
+    assert [name for name, _payload in player.actions[-2:]] == ["pause", "resume"]
+
+
+@pytest.mark.asyncio
+async def test_voice_reply_resume_does_not_restart_a_superseded_track(
+    service: MusicService,
+) -> None:
+    """A later user action must win over a stale voice-owned resume."""
+    await service.search("s1", "周杰伦", limit=10)
+    await service.play("s1", index=0)
+    assert await service.pause_for_voice_reply("s1") is True
+
+    # Simulate a new track being started before the old reply finishes.
+    await service.play("s1", index=1)
+    assert await service.resume_after_voice_reply("s1") is False
+
+    player = service._player  # noqa: SLF001
+    assert [name for name, _payload in player.actions][-1] == "play"

@@ -54,7 +54,7 @@ def test_system_prompt_keeps_general_assistant_questions_out_of_recommendations(
     assert "介绍这位歌手" in SYSTEM_PROMPT
     assert "介绍个城市" in SYSTEM_PROMPT
     assert "不要推荐歌曲" in SYSTEM_PROMPT
-    assert "80 个汉字以内" in SYSTEM_PROMPT
+    assert "50 个汉字以内" in SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio

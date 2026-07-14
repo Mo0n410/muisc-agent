@@ -103,28 +103,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument(
-        "--once", action="store_true",
+        "--once",
+        action="store_true",
         help="Capture one utterance, print the transcript, exit.",
     )
     mode.add_argument(
-        "--assistant", action="store_true",
+        "--assistant",
+        action="store_true",
         help="Push-to-talk loop that forwards each transcript to the "
-             "ApplicationRuntime.orchestrator.",
+        "ApplicationRuntime.orchestrator.",
     )
     parser.add_argument(
-        "--duration", type=float, default=None,
-        help="Override VOICE_RECORD_SECONDS (must be > 0 and <= 60).",
+        "--duration",
+        type=float,
+        default=None,
+        help="Override the endpointed capture safety cap (must be > 0 and <= 60).",
     )
     parser.add_argument(
-        "--device", type=int, default=None,
+        "--device",
+        type=int,
+        default=None,
         help="Override VOICE_INPUT_DEVICE (PortAudio device index).",
     )
     parser.add_argument(
-        "--user-id", default="default-user",
+        "--user-id",
+        default="default-user",
         help="Long-term preferences are keyed on this id (default-user).",
     )
     parser.add_argument(
-        "--session-id", default=None,
+        "--session-id",
+        default=None,
         help="Short-term conversation session id (default: random).",
     )
     return parser
@@ -157,8 +165,7 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
         from app.voice import VoiceDependencyError
 
         raise VoiceDependencyError(
-            "缺少可选依赖，无法运行语音链路。请执行：\n"
-            "    pip install -e '.[dev,voice]'"
+            "缺少可选依赖，无法运行语音链路。请执行：\n    pip install -e '.[dev,voice]'"
         ) from exc
 
     recorder = SoundDeviceRecorder(
@@ -191,6 +198,15 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
         capture_sample_rate=settings.voice_capture_sample_rate,
         asr_sample_rate=settings.voice_asr_sample_rate,
         vad_padding_ms=settings.voice_vad_padding_ms,
+        endpoint_start_timeout_seconds=settings.voice_endpoint_start_timeout_seconds,
+        endpoint_silence_seconds=settings.voice_endpoint_silence_seconds,
+        endpoint_min_speech_seconds=settings.voice_endpoint_min_speech_seconds,
+        endpoint_energy_threshold=settings.voice_endpoint_energy_threshold,
+        endpoint_chunk_ms=settings.voice_endpoint_chunk_ms,
+        endpoint_preroll_ms=settings.voice_endpoint_preroll_ms,
+        recordings_directory=(
+            Path(settings.voice_recordings_dir) if settings.voice_save_recordings else None
+        ),
     )
 
 
@@ -204,8 +220,7 @@ def _format_error(exc: VoiceError) -> tuple[str, int]:
 
     if isinstance(exc, VoiceDependencyError):
         return (
-            "缺少可选依赖，无法运行语音链路。请执行：\n"
-            "    pip install -e '.[dev,voice]'",
+            "缺少可选依赖，无法运行语音链路。请执行：\n    pip install -e '.[dev,voice]'",
             EXIT_DEPENDENCY,
         )
     if isinstance(exc, VoiceDeviceError):
@@ -278,19 +293,22 @@ async def _run_once(settings: Settings) -> int:
     try:
         result = await pipeline.capture_and_transcribe(settings.voice_record_seconds)
     except NoSpeechDetected:
+        _print_saved_recording_path(pipeline)
         print("没有检测到语音。")
         return EXIT_NO_SPEECH
     except VoiceError as exc:
+        _print_saved_recording_path(pipeline)
         message, code = _format_error(exc)
         print(message)
         return code
 
+    _print_saved_recording_path(pipeline)
     capture_elapsed = time.perf_counter() - capture_started
     print(f"识别结果：{result.text}")
     print(
         f"capture_sample_rate={settings.voice_capture_sample_rate} "
         f"asr_sample_rate={settings.voice_asr_sample_rate} "
-        f"duration={settings.voice_record_seconds}s "
+        f"max_duration={settings.voice_record_seconds}s "
         f"capture_asr_elapsed={capture_elapsed:.3f}s "
         f"asr_inference={result.inference_seconds:.3f}s"
     )
@@ -355,6 +373,7 @@ async def _run_assistant(
     if tts_synthesizer is None or audio_player is None:
         from app.voice.audio_player import VoiceAudioPlayer  # noqa: WPS433
         from app.voice.tts import SherpaOnnxTTSSynthesizer  # noqa: WPS433
+
         if tts_synthesizer is None:
             tts_synthesizer = SherpaOnnxTTSSynthesizer(
                 model_name=settings.voice_tts_model,
@@ -367,13 +386,9 @@ async def _run_assistant(
     print("语音音乐助手已启动")
     print(f"user_id = {user_id}")
     print(f"session_id = {session_id}")
-    print("按回车开始录音，输入 /help 查看命令。")
+    print("直接输入文字可对话；按回车开始录音；输入 /help 查看命令。")
 
-    reader = (
-        input_reader
-        if input_reader is not None
-        else await _default_input_reader()
-    )
+    reader = input_reader if input_reader is not None else await _default_input_reader()
 
     try:
         while True:
@@ -412,9 +427,18 @@ async def _run_assistant(
                 continue
             if text == "/quit":
                 break
-            # Anything else typed on the prompt is a "skip this turn"
-            # instruction: useful when the user pressed Enter by
-            # mistake.
+            # Typed text is deliberately passed through untouched (apart from
+            # ``strip`` above), matching app.cli. Only ASR output gets the
+            # conservative punctuation cleanup in ``_assistant_turn``.
+            await _assistant_text_turn(
+                runtime,
+                settings,
+                user_id,
+                session_id,
+                text,
+                tts_synthesizer=tts_synthesizer,
+                audio_player=audio_player,
+            )
     finally:
         await runtime.close()
 
@@ -423,6 +447,7 @@ async def _run_assistant(
 
 
 _ASSISTANT_HELP = """命令：
+  直接输入文字 以文本方式和语音助手对话（回复仍会语音播报）
   按回车      录制一次语音并交给助手
   /help       显示此帮助
   /state      显示当前播放状态
@@ -456,7 +481,7 @@ async def _announce_recording_start() -> None:
     if PRE_RECORD_DELAY_SECONDS > 0:
         print(f"{PRE_RECORD_DELAY_SECONDS:g} 秒后开始录音……")
         await asyncio.sleep(PRE_RECORD_DELAY_SECONDS)
-    print("开始录音，请说话")
+    print("开始录音，请说话；说完后会自动识别。")
 
 
 def _print_turn_timing(
@@ -497,9 +522,11 @@ async def _assistant_turn(
     try:
         result = await pipeline.capture_and_transcribe(settings.voice_record_seconds)
     except NoSpeechDetected:
+        _print_saved_recording_path(pipeline)
         print("没有检测到语音。")
         return
     except VoiceError as exc:
+        _print_saved_recording_path(pipeline)
         message, _code = _format_error(exc)
         print(message)
         return
@@ -507,9 +534,11 @@ async def _assistant_turn(
         # The voice pipeline is the part that can fail in exotic ways
         # we don't classify (e.g. soundfile write failure). Stay in
         # the loop, but don't dump a traceback to the user.
+        _print_saved_recording_path(pipeline)
         print(f"语音链路异常：{exc}")
         return
 
+    _print_saved_recording_path(pipeline)
     capture_elapsed = time.perf_counter() - capture_started
     print(f"识别结果：{result.text}")
     normalized = _normalize_transcript(result.text)
@@ -517,11 +546,73 @@ async def _assistant_turn(
         print("没有识别到有效文字。")
         return
 
+    await _handle_assistant_text(
+        runtime,
+        settings,
+        user_id,
+        session_id,
+        normalized,
+        capture_asr_seconds=capture_elapsed,
+        turn_started=turn_started,
+        tts_synthesizer=tts_synthesizer,
+        audio_player=audio_player,
+    )
+
+
+def _print_saved_recording_path(pipeline: VoicePipeline) -> None:
+    """Print the optional archive path without requiring all test doubles."""
+    path = getattr(pipeline, "last_recording_path", None)
+    if isinstance(path, Path):
+        print(f"录音已保存：{path}")
+
+
+async def _assistant_text_turn(
+    runtime,
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+    text: str,
+    *,
+    tts_synthesizer: Any,
+    audio_player: Any,
+) -> None:
+    """Handle text entered at the voice CLI prompt.
+
+    This is an input convenience, not a parallel business path: it uses the
+    exact ``Orchestrator.handle(user_id, session_id, text)`` call as both the
+    normal text CLI and recognised voice input. The reply is still spoken so
+    this remains a voice-assistant session.
+    """
+    turn_started = time.perf_counter()
+    await _handle_assistant_text(
+        runtime,
+        settings,
+        user_id,
+        session_id,
+        text,
+        capture_asr_seconds=0.0,
+        turn_started=turn_started,
+        tts_synthesizer=tts_synthesizer,
+        audio_player=audio_player,
+    )
+
+
+async def _handle_assistant_text(
+    runtime,
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+    text: str,
+    *,
+    capture_asr_seconds: float,
+    turn_started: float,
+    tts_synthesizer: Any,
+    audio_player: Any,
+) -> None:
+    """Run the shared orchestrator/TTS response path for text from any source."""
     orchestrator_started = time.perf_counter()
     try:
-        response = await runtime.orchestrator.handle(
-            user_id, session_id, normalized
-        )
+        response = await runtime.orchestrator.handle(user_id, session_id, text)
     except Exception as exc:  # noqa: BLE001
         print(f"助手> 抱歉，处理请求时出错：{exc}")
         return
@@ -529,33 +620,92 @@ async def _assistant_turn(
     orchestrator_elapsed = time.perf_counter() - orchestrator_started
     print(f"助手> {response.reply}")
 
-    # TTS + ducking. The reply is short-circuited silently if it is
-    # empty; otherwise we always try to speak it, and we never let a
-    # TTS / playback failure take the loop down.
-    if not (response.reply or "").strip():
+    # A freshly-started song must not overlap its acknowledgement. Pause it
+    # before synthesis (not merely before WAV playback), then resume only
+    # after speech is completely done. Other chat replies retain the normal
+    # ducking behaviour in ``_speak_reply``.
+    paused_for_speech = await _pause_started_music_for_speech(response, runtime, session_id)
+    try:
+        # TTS + ducking. The reply is short-circuited silently if it is
+        # empty; otherwise we always try to speak it, and we never let a
+        # TTS / playback failure take the loop down.
+        if not (response.reply or "").strip():
+            _print_turn_timing(
+                capture_asr_seconds=capture_asr_seconds,
+                orchestrator_seconds=orchestrator_elapsed,
+                tts_synthesis_seconds=0.0,
+                tts_playback_seconds=0.0,
+                total_seconds=time.perf_counter() - turn_started,
+            )
+            return
+        from app.voice.speech_text import prepare_speech_text  # noqa: WPS433
+
+        speech_text = prepare_speech_text(
+            response.reply, max_chars=settings.voice_tts_max_chars
+        )
+        if speech_text != response.reply:
+            logger.debug("speech-only TTS text: %r", speech_text)
+        if not speech_text:
+            _print_turn_timing(
+                capture_asr_seconds=capture_asr_seconds,
+                orchestrator_seconds=orchestrator_elapsed,
+                tts_synthesis_seconds=0.0,
+                tts_playback_seconds=0.0,
+                total_seconds=time.perf_counter() - turn_started,
+            )
+            return
+
+        tts_synthesis_elapsed, tts_playback_elapsed = await _speak_reply(
+            response_reply=speech_text,
+            runtime=runtime,
+            session_id=session_id,
+            settings=settings,
+            tts_synthesizer=tts_synthesizer,
+            audio_player=audio_player,
+        )
         _print_turn_timing(
-            capture_asr_seconds=capture_elapsed,
+            capture_asr_seconds=capture_asr_seconds,
             orchestrator_seconds=orchestrator_elapsed,
-            tts_synthesis_seconds=0.0,
-            tts_playback_seconds=0.0,
+            tts_synthesis_seconds=tts_synthesis_elapsed,
+            tts_playback_seconds=tts_playback_elapsed,
             total_seconds=time.perf_counter() - turn_started,
         )
-        return
-    tts_synthesis_elapsed, tts_playback_elapsed = await _speak_reply(
-        response_reply=response.reply,
-        runtime=runtime,
-        session_id=session_id,
-        settings=settings,
-        tts_synthesizer=tts_synthesizer,
-        audio_player=audio_player,
-    )
-    _print_turn_timing(
-        capture_asr_seconds=capture_elapsed,
-        orchestrator_seconds=orchestrator_elapsed,
-        tts_synthesis_seconds=tts_synthesis_elapsed,
-        tts_playback_seconds=tts_playback_elapsed,
-        total_seconds=time.perf_counter() - turn_started,
-    )
+    finally:
+        if paused_for_speech:
+            await _resume_music_after_speech(runtime, session_id)
+
+
+async def _pause_started_music_for_speech(response: Any, runtime: Any, session_id: str) -> bool:
+    """Pause a successful start/skip/resume until its reply is spoken."""
+    from app.schemas import IntentType  # noqa: WPS433
+
+    intent = getattr(response, "intent", None)
+    playback = getattr(response, "playback", None)
+    reply = str(getattr(response, "reply", "")).strip()
+    if (
+        getattr(intent, "type", None)
+        not in {IntentType.PLAY, IntentType.NEXT, IntentType.PREVIOUS, IntentType.RESUME}
+        or getattr(playback, "status", None) != "playing"
+        # A failed PLAY can retain an older ``playing`` snapshot. Only these
+        # local MusicService success replies prove that this exact turn
+        # started, switched, or resumed a track.
+        or not reply.startswith(("正在播放", "已继续播放"))
+    ):
+        return False
+    music = runtime.orchestrator.music_service
+    try:
+        return bool(await music.pause_for_voice_reply(session_id))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not coordinate music before voice reply: %s", exc)
+        return False
+
+
+async def _resume_music_after_speech(runtime: Any, session_id: str) -> None:
+    """Best-effort completion of a temporary voice-owned music pause."""
+    try:
+        await runtime.orchestrator.music_service.resume_after_voice_reply(session_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("could not resume music after voice reply: %s", exc)
 
 
 async def _speak_reply(
@@ -689,9 +839,7 @@ def main(argv: list[str] | None = None) -> int:
         user_id = args.user_id or "default-user"
         session_id = args.session_id or f"s-{uuid.uuid4().hex[:8]}"
         try:
-            return asyncio.run(
-                _run_assistant(settings, user_id, session_id)
-            )
+            return asyncio.run(_run_assistant(settings, user_id, session_id))
         except KeyboardInterrupt:
             print("\n已取消。")
             return EXIT_OK
@@ -702,5 +850,4 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover
-
     raise SystemExit(main())

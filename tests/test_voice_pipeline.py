@@ -22,6 +22,16 @@ class _FakeRecorder:
         return self._buffer
 
 
+class _EndpointedFakeRecorder(_FakeRecorder):
+    def __init__(self, buffer: AudioBuffer) -> None:
+        super().__init__(buffer)
+        self.endpoint_calls: list[dict[str, float | int]] = []
+
+    async def record_until_silence(self, **kwargs) -> AudioBuffer:
+        self.endpoint_calls.append(kwargs)
+        return self._buffer
+
+
 class _FakeVAD:
     def __init__(self, segments: list[SpeechSegment]) -> None:
         self._segments = segments
@@ -61,6 +71,7 @@ def _build_pipeline(
     *,
     padding_ms: int = 200,
     buffer: AudioBuffer | None = None,
+    recordings_directory: Path | None = None,
 ) -> tuple[VoicePipeline, _FakeRecorder, _FakeVAD, _FakeASR]:
     if buffer is None:
         buffer = AudioBuffer(
@@ -71,9 +82,7 @@ def _build_pipeline(
     recorder = _FakeRecorder(buffer)
     vad = _FakeVAD(vad_segments)
     if asr is None:
-        asr = _FakeASR(
-            TranscriptionResult.from_raw("你好", text="你好", inference_seconds=0.1)
-        )
+        asr = _FakeASR(TranscriptionResult.from_raw("你好", text="你好", inference_seconds=0.1))
     pipeline = VoicePipeline(
         recorder=recorder,  # type: ignore[arg-type]
         vad=vad,  # type: ignore[arg-type]
@@ -81,6 +90,7 @@ def _build_pipeline(
         capture_sample_rate=buffer.sample_rate,
         asr_sample_rate=buffer.sample_rate,
         vad_padding_ms=padding_ms,
+        recordings_directory=recordings_directory,
     )
     return pipeline, recorder, vad, asr
 
@@ -93,6 +103,48 @@ async def test_pipeline_no_speech_raises_no_speech_detected() -> None:
 
 
 @pytest.mark.asyncio
+async def test_pipeline_archives_raw_capture_before_vad_rejects_it(tmp_path: Path) -> None:
+    """A user can inspect the actual mic audio even when VAD finds no speech."""
+    import soundfile as sf  # type: ignore[import-not-found]
+
+    buffer = AudioBuffer(
+        samples=np.linspace(-0.5, 0.5, 8000, dtype=np.float32),
+        sample_rate=16000,
+        channels=1,
+    )
+    pipeline, _, _, _ = _build_pipeline(
+        vad_segments=[],
+        buffer=buffer,
+        recordings_directory=tmp_path / "recordings",
+    )
+
+    with pytest.raises(NoSpeechDetected):
+        await pipeline.capture_and_transcribe(1.0)
+
+    recording = pipeline.last_recording_path
+    assert recording is not None
+    assert recording.parent == (tmp_path / "recordings").resolve()
+    assert recording.name.startswith("input-")
+    assert recording.suffix == ".wav"
+    info = sf.info(str(recording))
+    assert info.samplerate == 16000
+    assert info.frames == 8000
+
+
+@pytest.mark.asyncio
+async def test_pipeline_does_not_archive_when_disabled(tmp_path: Path) -> None:
+    pipeline, _, _, _ = _build_pipeline(
+        vad_segments=[SpeechSegment(start_ms=200, end_ms=800)],
+        recordings_directory=None,
+    )
+
+    await pipeline.capture_and_transcribe(1.0)
+
+    assert pipeline.last_recording_path is None
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.asyncio
 async def test_pipeline_padding_extends_clip() -> None:
     segments = [SpeechSegment(start_ms=200, end_ms=800)]
     pipeline, _, vad, asr = _build_pipeline(vad_segments=segments)
@@ -101,6 +153,30 @@ async def test_pipeline_padding_extends_clip() -> None:
     assert result.text == "你好"
     assert vad.paths and asr.paths
     assert vad.paths[0] != asr.paths[0]
+
+
+@pytest.mark.asyncio
+async def test_pipeline_uses_endpointed_capture_when_recorder_supports_it() -> None:
+    pipeline, recorder, _, _ = _build_pipeline(
+        vad_segments=[SpeechSegment(start_ms=200, end_ms=800)]
+    )
+    endpointed = _EndpointedFakeRecorder(recorder._buffer)
+    pipeline._recorder = endpointed  # type: ignore[assignment]
+
+    await pipeline.capture_and_transcribe(3.0)
+
+    assert recorder.calls == []
+    assert endpointed.endpoint_calls == [
+        {
+            "max_duration_seconds": 3.0,
+            "start_timeout_seconds": 3.0,
+            "silence_seconds": 0.8,
+            "min_speech_seconds": 0.2,
+            "energy_threshold": 0.008,
+            "chunk_ms": 50,
+            "preroll_ms": 150,
+        }
+    ]
 
 
 # ------------------------------------------------- clip precision (real soundfile)
@@ -192,9 +268,7 @@ async def test_pipeline_speech_wav_duration_with_smaller_padding(
     data_len = captured["data_len"]
     # 200 ms → 800 ms = 0.6 s = 9600 frames @ 16 kHz. Allow ±1 frame.
     expected_frames = int(0.6 * sr)
-    assert abs(data_len - expected_frames) <= 1, (
-        f"len(data)={data_len} expected≈{expected_frames}"
-    )
+    assert abs(data_len - expected_frames) <= 1, f"len(data)={data_len} expected≈{expected_frames}"
     assert sr == 16000
 
 
@@ -252,9 +326,7 @@ async def test_temporary_directory_removed_after_success(
         return result
 
     monkeypatch.setattr("app.voice.pipeline.tempfile.TemporaryDirectory", _spy_td)
-    pipeline, _, _, _ = _build_pipeline(
-        vad_segments=[SpeechSegment(start_ms=200, end_ms=800)]
-    )
+    pipeline, _, _, _ = _build_pipeline(vad_segments=[SpeechSegment(start_ms=200, end_ms=800)])
     await pipeline.capture_and_transcribe(1.0)
     assert captured["path"].exists() is False, (
         "TemporaryDirectory was not cleaned up after a successful run"
@@ -336,9 +408,7 @@ async def test_vad_and_asr_run_in_worker_threads(
 
     pipeline, _, _, _ = _build_pipeline(
         vad_segments=[SpeechSegment(start_ms=200, end_ms=800)],
-        asr=_FakeASR(
-            TranscriptionResult.from_raw("ok", text="ok", inference_seconds=0.0)
-        ),
+        asr=_FakeASR(TranscriptionResult.from_raw("ok", text="ok", inference_seconds=0.0)),
     )
     await pipeline.capture_and_transcribe(1.0)
 
@@ -363,11 +433,7 @@ async def test_vad_runs_before_asr(monkeypatch: pytest.MonkeyPatch) -> None:
 
     class _RecordingASR(_FakeASR):
         def __init__(self) -> None:
-            super().__init__(
-                TranscriptionResult.from_raw(
-                    "ok", text="ok", inference_seconds=0.0
-                )
-            )
+            super().__init__(TranscriptionResult.from_raw("ok", text="ok", inference_seconds=0.0))
 
         def transcribe(self, wav_path: Path) -> TranscriptionResult:
             order.append("asr")
@@ -397,11 +463,7 @@ async def test_asr_sees_speech_wav_while_thread_runs(
 
     class _PeekASR(_FakeASR):
         def __init__(self) -> None:
-            super().__init__(
-                TranscriptionResult.from_raw(
-                    "ok", text="ok", inference_seconds=0.0
-                )
-            )
+            super().__init__(TranscriptionResult.from_raw("ok", text="ok", inference_seconds=0.0))
 
         def transcribe(self, wav_path: Path) -> TranscriptionResult:
             seen["exists_in_thread"] = wav_path.exists()

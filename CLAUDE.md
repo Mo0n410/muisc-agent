@@ -247,21 +247,39 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
 - 引入了 `voice_tts_speed`；
 - 让 TTS 初始化参数更贴合 Sherpa-Onnx。
 
-### 语音响应延迟优化（2026-07-13）
+### 语音响应与自动端点采集（2026-07-14）
 
-`voice_cli` 的按回车单轮录音采用固定窗口采集，窗口等待通常比 ASR 推理本身更容易造成体感延迟。
-本轮完成低风险优化：
+`voice_cli` 仍采用按回车触发的一次语音输入，但不再等待固定录音窗口：
 
-- `PRE_RECORD_DELAY_SECONDS` 默认改为 `0`，按回车后立即提示“开始录音，请说话”；
-- `VOICE_RECORD_SECONDS` 默认改为 `2`，`.env.example` 同步更新；对于短命令可直接节省约 1 秒。
-  已有 `.env` 会覆盖默认值；较长口述若被截断，再调回 `3` 或通过 `--duration` 覆盖；
+- `PRE_RECORD_DELAY_SECONDS` 默认是 `0`，按回车后立即提示开始说话；
+- `SoundDeviceRecorder` 使用 `InputStream` 持续读取短音频块。检测到有效音量后开始保留音频，
+  在约 `0.8` 秒连续静音后自动结束录音；
+- `VOICE_RECORD_SECONDS=12` 是最长保护上限，`VOICE_ENDPOINT_START_TIMEOUT_SECONDS=6`
+  限制未开始说话的等待。可通过 `.env` 或 `--duration` 调整上限；
+- `VOICE_ENDPOINT_PREROLL_MS=150` 保留触发阈值前极短的音频，减少首个音节被截断的风险；
+- 实时能量检测只用于 endpointing；完整录音仍经 FSMN-VAD 检测、裁剪后再交给 SenseVoice ASR，
+  防止背景噪声直接进入识别；
+- 每轮实际采集到的原始麦克风输入默认写入 `VOICE_RECORDINGS_DIR`（默认
+  `data/voice-recordings/`）下的独立 WAV，便于人工回听和识别排查；归档在 VAD/ASR 前执行，
+  所以识别失败的录音也会保留。可设 `VOICE_SAVE_RECORDINGS=false` 关闭，归档写入失败只记日志，
+  不会中断语音回合；
 - 音乐 ducking 改为 TTS 合成完成、即将播放前才开始，避免播放器控制阻塞 TTS 合成，且不会在尚无语音输出时提前压低音乐；
-- Gemini 普通回复目标控制在 80 个汉字以内，减少 TTS 合成与播报时长；
+  但本轮若已成功启动/切换/恢复歌曲，`MusicService` 会先作内部临时暂停，等完整 TTS 播报（含蓝牙恢复延迟）结束才恢复，
+  从而保证“正在播放”提示不与歌曲重叠。该临时暂停不产生用户可见的“已暂停”回复、不写历史，也不会作用于普通聊天播报；
+- Gemini 普通回复目标控制在 50 个汉字以内，减少 TTS 合成与播报时长；终端仍显示完整回复，但 TTS 使用
+  `prepare_speech_text()` 的播报专用精简文本，默认最多 `VOICE_TTS_MAX_CHARS=60`：多首列表只读选择提示，
+  推荐/播放提示优先读歌名，冗长歌手与版本信息不逐项朗读。英文会转为小写并与中文分词，减少当前 Melo 前端按字符处理；
+  日文、韩文等当前模型不支持的文字不会强行逐字播报；
 - `--once` 输出采集/识别总耗时；assistant 每轮播报完成后输出采集/识别、业务处理、
-  TTS 合成、TTS 播放和端到端总耗时，便于区分录音、LLM/音乐源和 TTS 的瓶颈。
+  TTS 合成、TTS 播放和端到端总耗时，便于区分录音、LLM/音乐源和 TTS 的瓶颈；
+- `--assistant` 支持混合输入：空回车开始一轮语音采集；在 `你>` 后直接键入任意非命令文字则直接
+  交给同一个 `Orchestrator.handle(user_id, session_id, text)`，回复仍由 TTS 播报。两者在同一
+  `user_id/session_id` 下共用会话上下文、待确认歌曲、偏好和播放历史。只有语音路径额外受到
+  endpointing、VAD、ASR 与识别文本清洗影响，因此应使用同一用户和 session 的键入文本作为业务逻辑对照。
 
-仍是单次、固定窗口采集；要在用户停顿后立即结束录音，需要持续音频流和 VAD endpointing，
-进一步的流式 ASR、Gemini 与分句 TTS 均归阶段四，暂不在阶段三混入重构。
+这不是阶段四的持续监听、唤醒词或流式 ASR：用户仍需按空回车开始一轮语音输入。真实设备上若环境噪声
+被误判为语音，可上调 `VOICE_ENDPOINT_ENERGY_THRESHOLD`；若说话尾音被截断，可提高
+`VOICE_ENDPOINT_SILENCE_SECONDS`。
 
 ### 测试状态
 

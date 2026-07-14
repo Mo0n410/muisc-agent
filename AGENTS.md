@@ -39,11 +39,25 @@ Sherpa-Onnx TTS 的核心链路修复已完成，仍需在实际音箱/蓝牙设
 
 本轮已修复：TTS 配置的 `data_dir`/`dict_dir`、sounddevice 播放采样率、整数 PCM 归一化和 TTS 音频元数据诊断日志。
 
-语音 CLI 的低风险响应优化已完成：按回车后默认立即开始录音（不再固定等待 2 秒），
-默认 `VOICE_RECORD_SECONDS` 为 2 秒，并在每轮播报结束后输出采集/识别、业务处理、
-TTS 合成、TTS 播放和总耗时。已有 `.env` 的值会覆盖该默认值；较长口述若被截断，
-再调回 `3` 或通过 `--duration` 覆盖。TTS 完成后才 duck 音乐，避免播放器控制挡在合成前；Gemini 默认语音回复应控制在 80 字以内。真正的“说完即响应”仍需实时
-端点检测/流式链路，属于阶段四，不在本轮提前实现。
+语音 CLI 使用按回车触发的自动端点采集：回车后立即监听，检测到语音才开始保留音频，
+说完静音约 `0.8` 秒后自动送入 FSMN-VAD 和 ASR。`VOICE_RECORD_SECONDS=12` 是最长保护上限，
+不再是固定录音窗口；`VOICE_ENDPOINT_START_TIMEOUT_SECONDS`、
+`VOICE_ENDPOINT_SILENCE_SECONDS`、`VOICE_ENDPOINT_ENERGY_THRESHOLD` 和
+`VOICE_ENDPOINT_CHUNK_MS` 可按设备噪声和说话习惯调整；`VOICE_ENDPOINT_PREROLL_MS`
+保留语音开始前极短的音频，避免截掉第一个音节。该实时能量门只负责控制麦克风开关，
+最终语音段仍由 FSMN-VAD 验证和裁剪。`voice_cli --assistant` 中，空回车触发一轮语音采集；
+默认会把每轮实际采集到的原始麦克风输入保存为本地 WAV，路径由
+`VOICE_RECORDINGS_DIR`（默认 `data/voice-recordings/`）指定；可用
+`VOICE_SAVE_RECORDINGS=false` 关闭。归档发生在 VAD/ASR 前，因此即使识别失败也可回听排查，
+且保存失败不会中断本轮对话。
+直接键入任意非命令文本则跳过麦克风/ASR，进入同一个 `Orchestrator.handle(user_id, session_id, text)`，
+回复仍会 TTS 播报。两种输入方式在同一 `user_id/session_id` 下共享多轮上下文、待确认歌曲、偏好和播放历史；
+只有语音额外受端点检测、VAD、ASR 和识别文本清洗影响。每轮播报结束后输出采集/识别、业务处理、TTS 合成、
+TTS 播放和总耗时。终端保持完整回复，TTS 则播报单独生成的精简文本（默认最多 60 字）：列表只读选择提示，
+播放/推荐提示优先只读歌名；英文词会按模型词典的小写形式处理，当前 Melo 模型不支持的文字会避免逐字硬读。
+对成功启动、切换、上一/下一首或恢复播放的语音回合，歌曲会先被内部暂停，待整段 TTS 播报结束后才恢复，
+避免“正在播放”与歌曲重叠；普通聊天播报仍采用 ducking。TTS 完成后才 duck 音乐，避免播放器控制挡在合成前；
+Gemini 默认语音回复应控制在 50 字以内。
 
 ## 不可违反的业务约束
 
@@ -92,7 +106,7 @@ npm install
 npm start
 ```
 
-只改文档时通常不需要跑测试；改 TTS、ducking 或 `voice_cli` 时至少运行相关测试、全量测试和 `ruff check .`。真实 TTS 还需要人工听感验证。
+只改文档时通常不需要跑测试；改 TTS、ducking、`voice_cli` 或录音端点逻辑时至少运行相关测试、全量测试和 `ruff check .`。真实 TTS 还需要人工听感验证；端点逻辑还需在真实麦克风环境确认起止阈值。
 
 ## 启动时检查清单
 

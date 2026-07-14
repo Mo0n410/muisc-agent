@@ -65,6 +65,10 @@ class MusicService:
         self._states: dict[str, SessionMusicState] = {}
         self._locks: dict[str, asyncio.Lock] = {}
         self._states_lock = asyncio.Lock()
+        # Tracks temporarily paused by voice_cli while it announces a newly
+        # started song. This is separate from a user-visible pause: it is
+        # never persisted or returned as a PlayResult.
+        self._voice_reply_pauses: dict[str, str] = {}
 
     @property
     def provider_name(self) -> str:
@@ -655,6 +659,52 @@ class MusicService:
         async with lock:
             state.search_results = [track]
             return await self._play_track(state, track, rebuild_queue=True)
+
+    async def pause_for_voice_reply(self, session_id: str) -> bool:
+        """Temporarily pause a just-started track while voice TTS speaks.
+
+        This is an internal audio-coordination primitive, not a user music
+        command: it deliberately returns no spoken reply and records no
+        history. ``True`` means this call owns a temporary pause and must be
+        paired with :meth:`resume_after_voice_reply`.
+        """
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            await self._refresh_runtime_status(state)
+            if state.status != STATUS_PLAYING or state.queue_index is None:
+                return False
+            track = state.queue[state.queue_index]
+            try:
+                await self._player.pause()
+            except PlayerError as exc:
+                logger.debug("could not pause music for voice reply: %s", exc)
+                return False
+            state.status = STATUS_PAUSED
+            self._voice_reply_pauses[session_id] = track.id
+            return True
+
+    async def resume_after_voice_reply(self, session_id: str) -> bool:
+        """Resume only the track temporarily paused by voice TTS.
+
+        A different current track, an idle player, or a missing marker means
+        another action superseded the voice turn, so this method safely does
+        nothing rather than unexpectedly restarting music.
+        """
+        state, lock = await self._state_for(session_id)
+        async with lock:
+            paused_track_id = self._voice_reply_pauses.pop(session_id, None)
+            if paused_track_id is None or state.queue_index is None:
+                return False
+            current = state.queue[state.queue_index]
+            if current.id != paused_track_id or state.status != STATUS_PAUSED:
+                return False
+            try:
+                await self._player.resume()
+            except PlayerError as exc:
+                logger.debug("could not resume music after voice reply: %s", exc)
+                return False
+            state.status = STATUS_PLAYING
+            return True
 
     async def pause(self, session_id: str) -> PlayResult:
         state, lock = await self._state_for(session_id)

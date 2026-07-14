@@ -9,7 +9,7 @@ from __future__ import annotations
 import asyncio
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -379,3 +379,79 @@ async def test_tts_temp_file_cleaned_up_after_failure() -> None:
     # No wav was produced so nothing to clean, but the temp dir was
     # still entered and exited cleanly (no exception leaked).
     assert len(player.played) == 0
+
+@pytest.mark.asyncio
+async def test_successful_playback_reply_waits_until_tts_has_finished() -> None:
+    """A successful music-start reply owns a pause/resume around its full
+    TTS turn, so music cannot overlap speech.
+    """
+    from app.schemas import Intent, IntentType
+
+    events: list[str] = []
+
+    class _CoordinatedMusic(_FakeMusicService):
+        async def pause_for_voice_reply(self, session_id: str) -> bool:
+            events.append("music-pause")
+            self._status = "paused"
+            return True
+
+        async def resume_after_voice_reply(self, session_id: str) -> bool:
+            events.append("music-resume")
+            self._status = "playing"
+            return True
+
+    class _EventTTS(_FakeTTS):
+        def synthesize(self, text: str, output_path) -> float:
+            events.append("tts-synthesize")
+            return super().synthesize(text, output_path)
+
+    class _EventAudio(_FakeAudioPlayer):
+        def play_wav(self, path) -> None:
+            events.append("tts-play")
+            super().play_wav(path)
+
+    music = _CoordinatedMusic(status="playing")
+    runtime = MagicMock()
+    runtime.orchestrator.music_service = music
+    runtime.orchestrator.handle = AsyncMock(
+        return_value=MagicMock(
+            reply="正在播放：晴天 - 周杰伦",
+            intent=Intent(type=IntentType.PLAY),
+            playback=MagicMock(status="playing"),
+        )
+    )
+
+    await vc._handle_assistant_text(
+        runtime,
+        _settings(voice_bluetooth_restore_delay=0.0),
+        "u1",
+        "s1",
+        "播放晴天",
+        capture_asr_seconds=0.0,
+        turn_started=0.0,
+        tts_synthesizer=_EventTTS(),
+        audio_player=_EventAudio(),
+    )
+
+    assert events == ["music-pause", "tts-synthesize", "tts-play", "music-resume"]
+
+
+@pytest.mark.asyncio
+async def test_failed_play_reply_does_not_pause_existing_music() -> None:
+    """A PLAY intent alone is insufficient: only the local success reply
+    should delay music for speech.
+    """
+    from app.schemas import Intent, IntentType
+
+    music = _FakeMusicService(status="playing")
+    music.pause_for_voice_reply = AsyncMock(return_value=True)
+    runtime = MagicMock()
+    runtime.orchestrator.music_service = music
+    response = MagicMock(
+        reply="没有找到这首歌。",
+        intent=Intent(type=IntentType.PLAY),
+        playback=MagicMock(status="playing"),
+    )
+
+    assert await vc._pause_started_music_for_speech(response, runtime, "s1") is False
+    music.pause_for_voice_reply.assert_not_awaited()

@@ -92,12 +92,11 @@ def _settings(**overrides) -> Settings:
 
 def _patch_settings(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
     """Make ``get_settings()`` return our own instance."""
-    monkeypatch.setattr(
-        "app.voice_cli.get_settings", lambda: settings
-    )
+    monkeypatch.setattr("app.voice_cli.get_settings", lambda: settings)
     # Reset the cached singleton so any later code that reaches for the
     # real function still re-imports a fresh Settings().
     from app import config as app_config
+
     app_config.reset_settings_cache()
 
 
@@ -107,10 +106,12 @@ def _make_capture_then_transcribe(side_effect_or_value):
     The factory returns a coroutine function which is what
     ``VoicePipeline.capture_and_transcribe`` expects.
     """
+
     async def _capture_and_transcribe(duration: float):
         if isinstance(side_effect_or_value, BaseException):
             raise side_effect_or_value
         return side_effect_or_value
+
     return _capture_and_transcribe
 
 
@@ -131,17 +132,14 @@ def _wire_pipeline(monkeypatch, side_effect_or_value):
     """
     _install_fake_voice_modules(monkeypatch)
     pipeline_instance = MagicMock()
-    pipeline_instance.capture_and_transcribe = _make_capture_then_transcribe(
-        side_effect_or_value
-    )
-    monkeypatch.setattr(
-        "app.voice_cli._build_pipeline", lambda settings: pipeline_instance
-    )
+    pipeline_instance.capture_and_transcribe = _make_capture_then_transcribe(side_effect_or_value)
+    monkeypatch.setattr("app.voice_cli._build_pipeline", lambda settings: pipeline_instance)
     return {"pipeline": pipeline_instance}
 
 
 def test_cli_success(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     from app.voice.models import TranscriptionResult
+
     _wire_pipeline(
         monkeypatch,
         TranscriptionResult.from_raw(
@@ -166,7 +164,9 @@ def test_cli_success(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixt
     assert "Traceback" not in err
 
 
-def test_cli_no_speech_exits_2(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_no_speech_exits_2(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     _wire_pipeline(monkeypatch, NoSpeechDetected("none"))
     _patch_settings(monkeypatch, _settings())
 
@@ -180,7 +180,46 @@ def test_cli_no_speech_exits_2(monkeypatch: pytest.MonkeyPatch, capsys: pytest.C
     assert "Traceback" not in err
 
 
-def test_cli_dependency_error_exits_4(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_prints_archived_recording_path_after_capture(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path
+) -> None:
+    from app.voice.models import TranscriptionResult
+
+    wired = _wire_pipeline(
+        monkeypatch,
+        TranscriptionResult.from_raw("你好", text="你好", inference_seconds=0.1),
+    )
+    recording = tmp_path / "input.wav"
+    wired["pipeline"].last_recording_path = recording
+    _patch_settings(monkeypatch, _settings())
+
+    rc = main(["--once"])
+
+    assert rc == EXIT_OK
+    assert f"录音已保存：{recording}" in capsys.readouterr().out
+
+
+def test_cli_does_not_print_recording_path_when_pipeline_has_none(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app.voice.models import TranscriptionResult
+
+    wired = _wire_pipeline(
+        monkeypatch,
+        TranscriptionResult.from_raw("你好", text="你好", inference_seconds=0.1),
+    )
+    wired["pipeline"].last_recording_path = None
+    _patch_settings(monkeypatch, _settings())
+
+    rc = main(["--once"])
+
+    assert rc == EXIT_OK
+    assert "录音已保存：" not in capsys.readouterr().out
+
+
+def test_cli_dependency_error_exits_4(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """A VoiceDependencyError raised inside ``_build_pipeline`` (or by
     the lazy imports) must produce the friendly install hint on stdout
     and nothing on stderr.
@@ -198,7 +237,9 @@ def test_cli_dependency_error_exits_4(monkeypatch: pytest.MonkeyPatch, capsys: p
     assert "Traceback" not in err
 
 
-def test_cli_device_error_exits_5(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_device_error_exits_5(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     _wire_pipeline(monkeypatch, VoiceDeviceError("no mic"))
     _patch_settings(monkeypatch, _settings())
 
@@ -212,7 +253,9 @@ def test_cli_device_error_exits_5(monkeypatch: pytest.MonkeyPatch, capsys: pytes
     assert "Traceback" not in err
 
 
-def test_cli_asr_failure_exits_6(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_asr_failure_exits_6(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """VoiceASRFailure raised by the pipeline: friendly prompt on
     stdout, no stderr noise.
     """
@@ -230,7 +273,9 @@ def test_cli_asr_failure_exits_6(monkeypatch: pytest.MonkeyPatch, capsys: pytest
     assert "Traceback" not in err
 
 
-def test_cli_vad_recording_etc_failures_friendly(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_vad_recording_etc_failures_friendly(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """All other known VoiceError subclasses get their own friendly
     prompt and produce no stderr.
     """
@@ -250,7 +295,9 @@ def test_cli_vad_recording_etc_failures_friendly(monkeypatch: pytest.MonkeyPatch
         assert "Traceback" not in err
 
 
-def test_cli_duration_validation(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_cli_duration_validation(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     _install_fake_voice_modules(monkeypatch)
     _patch_settings(monkeypatch, _settings())
     with pytest.raises(SystemExit):
@@ -286,6 +333,7 @@ def test_cli_missing_voice_extra_exits_4_without_traceback(
         return real_import(name, *args, **kwargs)
 
     import builtins
+
     real_import = builtins.__import__
     monkeypatch.setattr(builtins, "__import__", _explode)
 
@@ -331,9 +379,7 @@ def test_cli_device_override_reaches_recorder(
     """``--device 7`` must reach the SoundDeviceRecorder ctor."""
     fakes = _install_fake_voice_modules(monkeypatch)
     pipeline_instance = MagicMock()
-    pipeline_instance.capture_and_transcribe = _make_capture_then_transcribe(
-        _make_ok_result()
-    )
+    pipeline_instance.capture_and_transcribe = _make_capture_then_transcribe(_make_ok_result())
     fakes["pipeline"].VoicePipeline.return_value = pipeline_instance
     _patch_settings(monkeypatch, _settings(voice_input_device=None))
 
@@ -397,10 +443,10 @@ def test_cli_never_real_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
     assert elapsed < 1.0, f"CLI took {elapsed:.3f}s — autouse sleep fix is broken"
 
 
-def test_default_voice_record_window_is_two_seconds() -> None:
-    """The single-shot default prioritises short-command response latency."""
+def test_default_voice_record_cap_is_twelve_seconds() -> None:
+    """Endpointed capture may run longer than a short command, but has a cap."""
     settings = Settings(_env_file=None)
-    assert settings.voice_record_seconds == 2.0
+    assert settings.voice_record_seconds == 12.0
 
 
 def test_pre_record_delay_defaults_to_zero() -> None:
@@ -410,4 +456,5 @@ def test_pre_record_delay_defaults_to_zero() -> None:
 
 def _make_ok_result():
     from app.voice.models import TranscriptionResult
+
     return TranscriptionResult.from_raw("ok", text="ok", inference_seconds=0.0)
