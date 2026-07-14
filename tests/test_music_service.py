@@ -854,3 +854,44 @@ async def test_query_results_with_exact_artist_skip_catalogue_validation() -> No
     assert result.playback.status == "playing"
     # Only the full-query round-trip happened.
     assert provider.search_calls == ["周杰伦的晴天"]
+
+
+@pytest.mark.asyncio
+async def test_search_index_play_passes_the_selected_track_url_to_player() -> None:
+    """Different numbered search results must reach the player as different URLs."""
+
+    class DistinctUrlProvider(MockMusicProvider):
+        def _attach_url(self, track: TrackDTO) -> TrackDTO:
+            return track.model_copy(
+                update={"playable_url": f"http://example/audio/{track.id}.mp3"}
+            )
+
+        async def get_playable_url(self, track_id: str) -> str | None:
+            if any(track.id == track_id for track in self._catalog):
+                return f"http://example/audio/{track_id}.mp3"
+            return None
+
+    provider = DistinctUrlProvider()
+    provider._catalog.append(
+        TrackDTO(
+            id="mock-5",
+            name="夜曲",
+            artists=["周杰伦"],
+            album="十一月的萧邦",
+            source="mock",
+        )
+    )
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+
+    await service.search("s1", "周杰伦", limit=10)
+    await service.play("s1", index=0)
+    await service.play("s1", index=1)
+    await service.play("s1", index=2)
+
+    play_urls = [payload["url"] for action, payload in player.actions if action == "play"]
+    assert play_urls == [
+        "http://example/audio/mock-1.mp3",
+        "http://example/audio/mock-2.mp3",
+        "http://example/audio/mock-5.mp3",
+    ]

@@ -24,6 +24,7 @@ from app.orchestrator import Orchestrator
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.playback_history_repository import PlaybackHistoryRepository
 from app.repositories.preference_repository import PreferenceRepository
+from app.repositories.session_summary_repository import SessionSummaryRepository
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +112,7 @@ async def build_application_runtime(
             conversation_repo=ConversationRepository(db),
             preference_repo=PreferenceRepository(db),
             playback_history_repo=PlaybackHistoryRepository(db),
+            session_summary_repo=SessionSummaryRepository(db),
             llm=llm,
             max_context_messages=resolved.max_context_messages,
             max_preferences=20,

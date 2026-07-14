@@ -589,20 +589,6 @@ async def _speak_reply(
     playback_elapsed = 0.0
     original_volume: int | None = None
     ducked = False
-    snapshot = None
-    try:
-        snapshot = await music.snapshot_dto(session_id)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("ducking snapshot failed: %s", exc)
-    if snapshot is not None and snapshot.status == "playing":
-        original_volume = snapshot.volume
-        target = min(snapshot.volume, settings.voice_ducking_volume)
-        if target < snapshot.volume:
-            try:
-                await music.set_volume(session_id, target)
-                ducked = True
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("ducking set_volume failed: %s", exc)
 
     try:
         with tempfile.TemporaryDirectory(prefix="ma-tts-") as tmp:
@@ -617,6 +603,26 @@ async def _speak_reply(
                 print(f"TTS 合成异常：{exc}")
                 return synthesis_elapsed, playback_elapsed
             synthesis_elapsed = time.perf_counter() - synthesis_started
+
+            # Duck immediately before the WAV is handed to the audio device,
+            # not before CPU-bound TTS inference. This removes player/socket
+            # work from the critical path to synthesis and avoids lowering
+            # background music while no voice audio is audible yet.
+            snapshot = None
+            try:
+                snapshot = await music.snapshot_dto(session_id)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("ducking snapshot failed: %s", exc)
+            if snapshot is not None and snapshot.status == "playing":
+                original_volume = snapshot.volume
+                target = min(snapshot.volume, settings.voice_ducking_volume)
+                if target < snapshot.volume:
+                    try:
+                        await music.set_volume(session_id, target)
+                        ducked = True
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("ducking set_volume failed: %s", exc)
+
             playback_started = time.perf_counter()
             try:
                 audio_player.play_wav(tts_wav)

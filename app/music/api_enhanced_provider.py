@@ -28,6 +28,10 @@ class ApiEnhancedMusicProvider(MusicProvider):
     SEARCH_PATH = "/cloudsearch"
     SONG_URL_PATH = "/song/url/v1"
     DEFAULT_LEVEL = "standard"
+    # api-enhanced caches every successful route by URL and cookies, but does
+    # not include a POST JSON body in that cache key. Playback URL requests
+    # differ precisely in their body ``id``, so they must bypass that cache.
+    _CACHE_BYPASS_HEADERS = {"x-apicache-bypass": "1"}
 
     def __init__(
         self,
@@ -54,10 +58,16 @@ class ApiEnhancedMusicProvider(MusicProvider):
             await self._client.aclose()
             self._client = None
 
-    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         client = await self._ensure_client()
         try:
-            response = await client.post(path, json=payload)
+            response = await client.post(path, json=payload, headers=headers)
         except httpx.HTTPError as exc:
             raise MusicProviderError(f"music api unreachable: {exc}") from exc
         if response.status_code < 200 or response.status_code >= 300:
@@ -96,6 +106,7 @@ class ApiEnhancedMusicProvider(MusicProvider):
         data = await self._post(
             self.SONG_URL_PATH,
             {"id": str(track_id), "level": self.DEFAULT_LEVEL},
+            headers=self._CACHE_BYPASS_HEADERS,
         )
         if data.get("code") != 200:
             logger.info("song/url/v1 non-200 code=%s", data.get("code"))
@@ -103,10 +114,25 @@ class ApiEnhancedMusicProvider(MusicProvider):
         items = data.get("data") or []
         if not items:
             return None
-        first = items[0] or {}
-        if first.get("code") != 200:
+        # ``song/url/v1`` is requested for one ID. Never silently send mpv
+        # the first URL from a malformed/stale multi-item response: that can
+        # make the UI name one song while the audio is another one.
+        requested_id = str(track_id)
+        item = next(
+            (
+                candidate
+                for candidate in items
+                if isinstance(candidate, dict)
+                and str(candidate.get("id")) == requested_id
+            ),
+            None,
+        )
+        if item is None:
+            logger.warning("song/url/v1 response did not contain requested track id")
             return None
-        url = first.get("url")
+        if item.get("code") != 200:
+            return None
+        url = item.get("url")
         if not url:
             return None
         return str(url)

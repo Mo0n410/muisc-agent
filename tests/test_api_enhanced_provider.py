@@ -131,7 +131,22 @@ async def test_get_playable_url_returns_url(provider: ApiEnhancedMusicProvider) 
         )
         url = await provider.get_playable_url("210049")
     assert route.called
+    assert route.calls[0].request.headers["x-apicache-bypass"] == "1"
     assert url == "http://m802.music.126.net/example/sample.mp3"
+
+
+@pytest.mark.asyncio
+async def test_get_playable_url_rejects_a_response_for_another_track(
+    provider: ApiEnhancedMusicProvider,
+) -> None:
+    payload = {
+        "code": 200,
+        "data": [{**SONG_URL_PAYLOAD["data"][0], "id": 210050}],
+    }
+    with respx.mock(base_url="http://api.test") as router:
+        router.post("/song/url/v1").mock(return_value=Response(200, json=payload))
+        url = await provider.get_playable_url("210049")
+    assert url is None
 
 
 @pytest.mark.asyncio

@@ -9,6 +9,7 @@ from app.music.service import MusicService
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.playback_history_repository import PlaybackHistoryRepository
 from app.repositories.preference_repository import PreferenceRepository
+from app.repositories.session_summary_repository import SessionSummaryRepository
 from app.schemas import (
     ChatResponse,
     Intent,
@@ -18,6 +19,8 @@ from app.schemas import (
 )
 
 logger = logging.getLogger(__name__)
+
+_SESSION_SUMMARY_MAX_CHARS = 1200
 
 _RECOMMENDATION_TITLE_RE = re.compile(r"《([^》]+)》")
 _ARTIST_PREFIX_MARKERS = (
@@ -73,6 +76,7 @@ class Orchestrator:
         max_context_messages: int,
         max_preferences: int = 20,
         playback_history_repo: PlaybackHistoryRepository | None = None,
+        session_summary_repo: SessionSummaryRepository | None = None,
     ) -> None:
         self._router = router
         self.music_service = music_service
@@ -84,7 +88,18 @@ class Orchestrator:
         self._max_context_messages = max_context_messages
         self._max_preferences = max_preferences
         self._history = playback_history_repo
+        self._session_summaries = session_summary_repo
+        # A pending list is confirmation-only and lasts one turn. Keep the
+        # most recently presented list separately so phrases such as
+        # “播放刚才第二首” still have an explicit, local referent after the
+        # confirmation slot has expired.
         self._pending_recommendations: dict[str, list[TrackDTO]] = {}
+        self._recent_recommendations: dict[str, list[TrackDTO]] = {}
+        # Updated only after the local player successfully starts a track.
+        # Keep a short per-session sequence rather than one ``last`` value:
+        # after A → B, “播放刚才那首” means A, not a duplicate playback of
+        # the currently playing B.
+        self._played_tracks_by_session: dict[str, list[TrackDTO]] = {}
 
     async def handle(
         self,
@@ -98,7 +113,7 @@ class Orchestrator:
 
         # 1) Read prior history BEFORE we save the current user message.
         history = self._conversations.recent_messages(
-            session_id, limit=self._max_context_messages
+            session_id, limit=self._max_context_messages, user_id=user_id
         )
 
         # 2) Route the intent. A short confirmation is meaningful only when
@@ -113,15 +128,31 @@ class Orchestrator:
             session_id in self._pending_recommendations
             and self._is_confirmation(clean_text)
         )
-        is_change_track = (
-            intent.type == IntentType.CHAT and self._is_change_track_request(clean_text)
-        )
+        is_change_track = self._is_change_track_request(clean_text)
+        is_exclude_current_artist = self._is_exclude_current_artist_request(clean_text)
         selection_index = self._recommendation_selection_index(clean_text)
         has_pending_selection = (
             selection_index is not None
             and session_id in self._pending_recommendations
         )
-        if not is_confirmation and not has_pending_selection:
+        # A numbered command keeps referring to the most recently shown
+        # recommendation list after its first item was selected. This takes
+        # precedence over the provider's transient search-result indices,
+        # otherwise “播放第一首” could replay the current song or select an
+        # unrelated previous search result.
+        has_recent_selection = selection_index is not None and (
+            session_id in self._recent_recommendations
+            # Keep an explicit “刚才第 N 首” as a local reference even if
+            # this session has no list, so it receives the precise missing-
+            # context reply instead of being mistaken for a title search.
+            or "刚才" in re.sub(r"\s+", "", clean_text)
+        )
+        is_last_played_reference = self._is_last_played_reference(clean_text)
+        if (
+            not is_confirmation
+            and not has_pending_selection
+            and not has_recent_selection
+        ):
             # A pending recommendation is one-turn context. Explicitly
             # changing topic must not leave an old song armed for a later
             # unrelated "好".
@@ -131,7 +162,12 @@ class Orchestrator:
         self._conversations.add_message(session_id, user_id, "user", clean_text)
 
         # 4) Dispatch.
-        if is_change_track:
+        if is_exclude_current_artist:
+            intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
+            reply, tracks, playback = await self._handle_exclude_current_artist(
+                user_id, session_id, clean_text, history
+            )
+        elif is_change_track:
             intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
             reply, tracks, playback = await self._handle_change_track(
                 user_id, session_id, clean_text, history
@@ -172,6 +208,15 @@ class Orchestrator:
                 reply, tracks, playback = await self._handle_confirm_play(
                     user_id, session_id, pending[selection_index]
                 )
+        elif has_recent_selection:
+            assert selection_index is not None
+            reply, tracks, playback, intent = await self._handle_recent_selection(
+                user_id, session_id, clean_text, selection_index
+            )
+        elif is_last_played_reference:
+            reply, tracks, playback, intent = await self._handle_last_played_reference(
+                user_id, session_id, clean_text
+            )
         elif intent.type == IntentType.SEARCH_MUSIC:
             reply, tracks, playback = await self._handle_search(session_id, intent)
         elif intent.type == IntentType.PLAY:
@@ -192,6 +237,10 @@ class Orchestrator:
             reply, tracks, playback = await self._handle_queue(session_id)
         elif intent.type == IntentType.SHOW_HISTORY:
             reply, tracks, playback = await self._handle_history(user_id, session_id)
+        elif intent.type == IntentType.SHOW_PLAYBACK_STATS:
+            reply, tracks, playback = await self._handle_playback_stats(user_id, session_id)
+        elif intent.type == IntentType.SHOW_PREFERENCES:
+            reply, tracks, playback = await self._handle_show_preferences(user_id, session_id)
         elif intent.type == IntentType.REMEMBER_PREFERENCE:
             reply, tracks = self._handle_remember_preference(user_id, intent)
             playback = await self._music.snapshot_dto(session_id)
@@ -199,14 +248,49 @@ class Orchestrator:
             reply, tracks = self._handle_forget_preference(user_id, intent)
             playback = await self._music.snapshot_dto(session_id)
         elif intent.type == IntentType.CHAT:
+            # Keep a durable self-description even when the user asks for a
+            # recommendation in the same utterance. The router only attaches
+            # these fields for "我平时/一直/通常喜欢…" forms; require the
+            # music-recommendation gate as a second guard before persisting.
+            if (
+                intent.preference_value
+                and intent.preference_sentiment
+                and self._requests_music_recommendation(clean_text)
+            ):
+                self._preferences.upsert(
+                    user_id=user_id,
+                    kind=intent.preference_kind or "general",
+                    value=intent.preference_value,
+                    sentiment=intent.preference_sentiment,
+                )
             reply, tracks, playback = await self._handle_chat(
                 user_id, session_id, clean_text, history
             )
-            reply, tracks = await self._capture_recommendation(
-                session_id,
-                reply,
-                max_tracks=1 if self._requests_single_recommendation(clean_text) else None,
-            )
+            # A model can mention a song while answering an explanation or a
+            # general-knowledge question.  Only an *explicit music
+            # recommendation request* may turn that text into local,
+            # selectable recommendation state.  Otherwise a preceding music
+            # turn could make “介绍这位歌手” or “介绍个城市” unexpectedly
+            # become a recommendation and arm a later “需要” for playback.
+            if self._requests_music_recommendation(clean_text):
+                # A fresh generic recommendation should not keep presenting
+                # the same song in one session merely because the model
+                # repeats it. Keep explicit song requests outside this path
+                # untouched.
+                current = playback.current_track
+                recent_tracks = list(self._recent_recommendations.get(session_id, []))
+                recent_tracks.extend(self._played_tracks_by_session.get(session_id, []))
+                reply, tracks = await self._capture_recommendation(
+                    session_id,
+                    reply,
+                    max_tracks=(
+                        1 if self._requests_single_recommendation(clean_text) else None
+                    ),
+                    min_tracks=self._requested_recommendation_count(clean_text),
+                    exclude_track=current,
+                    exclude_tracks=recent_tracks,
+                    fallback_session_id=session_id,
+                )
         else:
             reply = (
                 "我还不太理解这句话。你可以让我「搜索周杰伦」、"
@@ -216,8 +300,11 @@ class Orchestrator:
             tracks = []
             playback = await self._music.snapshot_dto(session_id)
 
-        # 5) Save the assistant reply.
+        # 5) Save the assistant reply, then compact old turns for future
+        # LLM calls. The summary is local text only; it does not modify
+        # explicit preferences or claim that a music action occurred.
         self._conversations.add_message(session_id, user_id, "assistant", reply)
+        self._refresh_session_summary(user_id, session_id)
 
         return ChatResponse(
             session_id=session_id,
@@ -262,33 +349,129 @@ class Orchestrator:
         return bool(re.search(r"推荐.*?(?:一|1)首", normalized))
 
     @staticmethod
+    def _requests_music_recommendation(text: str) -> bool:
+        """Whether this turn explicitly requests music recommendations.
+
+        ``CHAT`` is intentionally broad: the assistant must still answer
+        questions such as “介绍这位歌手” and “介绍个城市”.  Recommendation
+        extraction is a stateful music-only operation, so it needs a much
+        narrower gate than the generic chat route.  Requiring a music cue
+        prevents unrelated requests from being converted into pending songs
+        merely because an LLM reply happens to contain a title in 《》.
+        """
+        normalized = re.sub(r"\s+", "", text)
+        if not re.search(r"推荐|安利|有什么好听", normalized):
+            return False
+
+        return bool(
+            re.search(
+                r"(?:歌(?:曲|单|手)?|音乐|首|曲|听|专辑|摇滚|民谣|爵士|嘻哈|"
+                r"说唱|流行|R&B|rb)",
+                normalized,
+                flags=re.IGNORECASE,
+            )
+        )
+
+    @staticmethod
+    def _requested_recommendation_count(text: str) -> int | None:
+        """Return the minimum list size explicitly requested by the user.
+
+        ``推荐几首歌`` is a list request, not a request for the model's first
+        favourite. We use three for the open-ended wording and honour a
+        small explicit number when present. A concrete ``一首`` is handled
+        separately and deliberately returns ``None`` here.
+        """
+        normalized = re.sub(r"\s+", "", text)
+        if not re.search(r"推荐", normalized) or re.search(
+            r"推荐.*?(?:一|1)首", normalized
+        ):
+            return None
+        match = re.search(r"推荐.*?([2-5])首", normalized)
+        if match is not None:
+            return int(match.group(1))
+        match = re.search(r"推荐.*?([二三四五])首", normalized)
+        if match is not None:
+            return "二三四五".index(match.group(1)) + 2
+        if re.search(r"推荐.*?(?:几|多)首", normalized):
+            return 3
+        return None
+
+    @staticmethod
     def _is_change_track_request(text: str) -> bool:
-        """Recognise an unqualified request to replace the current song."""
-        normalized = text.strip().strip("，。！？!? ")
-        return normalized in {"换一首", "换一首歌", "换首歌", "换个歌"}
+        """Recognise a contextual request to replace the current song.
+
+        The request can carry a natural-language condition (for example,
+        “换一首更轻快的”) or refer back to the current song (“来一首类似刚才
+        那首的”). It is still dispatched locally: the LLM may suggest a
+        candidate, but ``MusicService`` resolves and starts the actual track.
+        """
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        if normalized.startswith(("换一首", "换首歌", "换首", "换个歌", "换歌")):
+            return True
+        return bool(re.fullmatch(r"来一首类似刚才那首(?:的(?:歌)?)?", normalized))
+
+    @staticmethod
+    def _is_exclude_current_artist_request(text: str) -> bool:
+        """Recognise an explicit request to stop hearing the current artist."""
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        return normalized in {
+            "不要这个歌手",
+            "别放这个歌手",
+            "不想听这个歌手",
+            "换个歌手",
+            # The catalog records performers in ``artists``. In a music
+            # conversation “这个作者” is commonly used to mean the current
+            # performer, so handle it with the same local exclusion rule.
+            "不要这个作者的",
+            "别放这个作者的",
+            "不想听这个作者的",
+            "换个作者",
+        }
 
     @staticmethod
     def _recommendation_selection_index(text: str) -> int | None:
-        """Return a 0-based index for a standalone recommendation choice."""
+        """Return a 0-based index for a local recommendation-list choice.
+
+        Accept both ordinary follow-ups (``播放第二首``) and natural
+        references to the displayed list (``播放刚才第三首`` / ``播放刚才第
+        3 首``). A list selection is resolved locally only when this session
+        actually has a pending or recent recommendation list; otherwise the
+        normal intent router remains responsible for search-result ordinals.
+        """
         normalized = text.strip().strip("，。！？!? ")
         match = re.fullmatch(
-            r"(?:(?:播放|放|来)\s*)?第\s*(\d+|[一二三四五六七八九十])\s*首(?:吧)?",
+            r"(?:(?:播放|放|来)\s*)?(?:刚才(?:的)?\s*(?:第\s*)?"
+            r"|第\s*)(\d+|[一二三四五六七八九十])\s*首(?:吧)?",
             normalized,
         )
         if match is None:
             return None
         raw = match.group(1)
-        if raw.isdigit():
-            value = int(raw)
-        else:
-            value = "一二三四五六七八九十".index(raw) + 1
+        value = int(raw) if raw.isdigit() else "一二三四五六七八九十".index(raw) + 1
         return value - 1 if value > 0 else None
+
+    @staticmethod
+    def _is_last_played_reference(text: str) -> bool:
+        """Recognise a replay request that has one local track referent."""
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        return normalized in {
+            "播放刚才那首",
+            "播放刚才的那首",
+            "放刚才那首",
+            "放刚才的那首",
+            "再放刚才那首",
+            "再放刚才的那首",
+        }
 
     # ----------------------------------------------------------------- handlers
 
     async def _handle_search(
         self, session_id: str, intent: Intent
     ) -> tuple[str, list, PlaybackStateDTO]:
+        # A deliberate music search opens a new numbered-result context.
+        # Subsequent “播放第一首” must address those search results, rather
+        # than an older recommendation list from the same session.
+        self._recent_recommendations.pop(session_id, None)
         query = (intent.query or "").strip()
         if not query:
             return "请告诉我你想搜索什么。", [], await self._music.snapshot_dto(session_id)
@@ -301,7 +484,11 @@ class Orchestrator:
         reply: str,
         *,
         max_tracks: int | None = None,
+        min_tracks: int | None = None,
         exclude_track: TrackDTO | None = None,
+        exclude_tracks: list[TrackDTO] | None = None,
+        exclude_artists: set[str] | None = None,
+        fallback_session_id: str | None = None,
     ) -> tuple[str, list[TrackDTO]]:
         """Resolve explicit LLM recommendations into real selectable tracks.
 
@@ -344,24 +531,75 @@ class Orchestrator:
             if track is not None:
                 tracks.append(track)
                 used_ids.add(track.id)
-        if exclude_track is not None:
+        excluded_tracks = ([exclude_track] if exclude_track is not None else []) + (
+            exclude_tracks or []
+        )
+        if excluded_tracks:
             tracks = [
                 track
                 for track in tracks
-                if not self._same_recommendation_track(track, exclude_track)
+                if not any(
+                    self._same_recommendation_track(track, excluded)
+                    for excluded in excluded_tracks
+                )
+            ]
+        if exclude_artists:
+            normalized_excluded = {
+                artist.strip().casefold()
+                for artist in exclude_artists
+                if artist.strip()
+            }
+            tracks = [
+                track
+                for track in tracks
+                if not any(
+                    artist.strip().casefold() in normalized_excluded
+                    for artist in track.artists
+                    if artist.strip()
+                )
             ]
         if max_tracks is not None:
             tracks = tracks[:max_tracks]
+        if min_tracks is not None and len(tracks) < min_tracks:
+            # Models occasionally answer “推荐几首歌” with only one title.
+            # Supplement it locally from the returned track's artist search
+            # results, but only with distinct tracks whose URLs are already
+            # verified. This preserves the requested list interaction and
+            # never exposes a merely plausible, unplayable item.
+            fallback_candidates = list(candidates)
+            for track in tracks:
+                fallback_candidates.extend(
+                    (track.name, artist) for artist in track.artists if artist.strip()
+                )
+            additional = await self._music.find_playable_recommendation_alternatives(
+                fallback_candidates,
+                limit=min_tracks - len(tracks),
+                exclude_track=exclude_track,
+                exclude_tracks=(exclude_tracks or []) + tracks,
+                exclude_artists=exclude_artists,
+            )
+            tracks.extend(additional)
         if not tracks:
             fallback = await self._music.find_playable_recommendation_alternative(
-                candidates, exclude_track=exclude_track
+                candidates,
+                exclude_track=exclude_track,
+                exclude_tracks=exclude_tracks,
+                exclude_artists=exclude_artists,
             )
+            if fallback is None and fallback_session_id is not None:
+                fallback = await self._music.find_playable_alternative(
+                    fallback_session_id,
+                    exclude_track=exclude_track,
+                    exclude_tracks=exclude_tracks,
+                    exclude_artists=exclude_artists,
+                )
             if fallback is None:
                 self._pending_recommendations.pop(session_id, None)
                 return "暂时没有找到可播放的推荐歌曲，请稍后再试。", []
             tracks = [fallback]
 
         self._pending_recommendations[session_id] = tracks
+        self._recent_recommendations[session_id] = list(tracks)
         if len(tracks) == 1:
             track = tracks[0]
             artists = ", ".join(track.artists) or "未知歌手"
@@ -435,6 +673,65 @@ class Orchestrator:
             "例如“播放第一首”。"
         )
 
+    async def _handle_recent_selection(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        selection_index: int,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, Intent]:
+        """Play a numbered item from the last recommendation list."""
+        recent = self._recent_recommendations.get(session_id)
+        if not recent:
+            return (
+                "我这里没有可供选择的刚才推荐，请先让我推荐几首歌。",
+                [],
+                await self._music.snapshot_dto(session_id),
+                Intent(type=IntentType.CHAT, raw_text=text),
+            )
+        if selection_index >= len(recent):
+            return (
+                f"刚才推荐了 {len(recent)} 首歌，请选择 1～{len(recent)} 首。",
+                list(recent),
+                await self._music.snapshot_dto(session_id),
+                Intent(type=IntentType.CHAT, raw_text=text),
+            )
+        self._pending_recommendations.pop(session_id, None)
+        intent = Intent(type=IntentType.PLAY, index=selection_index, raw_text=text)
+        reply, tracks, playback = await self._handle_confirm_play(
+            user_id, session_id, recent[selection_index]
+        )
+        return reply, tracks, playback, intent
+
+    async def _handle_last_played_reference(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, Intent]:
+        """Play the previous *different* locally started track in this session."""
+        played_tracks = self._played_tracks_by_session.get(session_id, [])
+        current = (await self._music.snapshot_dto(session_id)).current_track
+        track = next(
+            (
+                candidate
+                for candidate in reversed(played_tracks)
+                if current is None
+                or not self._same_recommendation_track(candidate, current)
+            ),
+            None,
+        )
+        if track is None:
+            return (
+                "这次会话里还没有上一首不同的歌曲。",
+                [],
+                await self._music.snapshot_dto(session_id),
+                Intent(type=IntentType.CHAT, raw_text=text),
+            )
+        intent = Intent(type=IntentType.PLAY, raw_text=text)
+        reply, tracks, playback = await self._handle_confirm_play(user_id, session_id, track)
+        return reply, tracks, playback, intent
+
     async def _handle_play(
         self, user_id: str, session_id: str, intent: Intent
     ) -> tuple[str, list, PlaybackStateDTO]:
@@ -457,6 +754,55 @@ class Orchestrator:
         result = await self._music.play_recommendation(session_id, pending)
         self._record_playback(user_id=user_id, session_id=session_id, result=result)
         return result.reply, [], result.playback
+
+    async def _handle_exclude_current_artist(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        history: list[dict[str, str]],
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO]:
+        """Recommend a verified song by another artist, awaiting confirmation."""
+        current = (await self._music.snapshot_dto(session_id)).current_track
+        excluded_artists = {
+            artist.strip() for artist in (current.artists if current else []) if artist.strip()
+        }
+        if current is None or not excluded_artists:
+            return (
+                "当前没有可供排除的歌手，请先播放一首歌。",
+                [],
+                await self._music.snapshot_dto(session_id),
+            )
+
+        recommendation_reply, tracks, playback = await self._handle_chat(
+            user_id, session_id, text, history
+        )
+        recommendation_reply, tracks = await self._capture_recommendation(
+            session_id,
+            recommendation_reply,
+            max_tracks=1,
+            exclude_track=current,
+            exclude_artists=excluded_artists,
+        )
+        if tracks:
+            return recommendation_reply, tracks, playback
+
+        fallback = await self._music.find_playable_alternative(
+            session_id,
+            exclude_track=current,
+            exclude_artists=excluded_artists,
+        )
+        if fallback is None:
+            self._pending_recommendations.pop(session_id, None)
+            return (
+                "暂时没找到其他歌手演唱的可播放歌曲，请稍后再试。",
+                [],
+                playback,
+            )
+        self._pending_recommendations[session_id] = [fallback]
+        self._recent_recommendations[session_id] = [fallback]
+        artists = ", ".join(fallback.artists) or "未知歌手"
+        return f"我推荐《{fallback.name}》- {artists}，需要直接播放吗？", [fallback], playback
 
     async def _handle_change_track(
         self,
@@ -507,10 +853,46 @@ class Orchestrator:
             reply = "最近播放：\n" + "\n".join(lines)
         return reply, [], await self._music.snapshot_dto(session_id)
 
+    async def _handle_playback_stats(
+        self, user_id: str, session_id: str
+    ) -> tuple[str, list, PlaybackStateDTO]:
+        """Report listening behaviour from locally recorded successful plays."""
+        if self._history is None:
+            return "播放统计功能尚未启用。", [], await self._music.snapshot_dto(session_id)
+        stats = self._history.listening_stats_for_user(user_id)
+        total_plays = stats["total_plays"]
+        if total_plays == 0:
+            reply = "你还没有可统计的播放记录。"
+        else:
+            artists = stats["artists"]
+            tracks = stats["tracks"]
+            artist_summary = "；".join(
+                f"{artist['name']}（{artist['play_count']} 次）" for artist in artists
+            ) or "暂无歌手数据"
+            track_summary = "；".join(
+                f"《{track['name']}》- {', '.join(track['artists']) or '未知歌手'}"
+                f"（{track['play_count']} 次）"
+                for track in tracks
+            ) or "暂无歌曲数据"
+            reply = (
+                f"根据 {total_plays} 次实际播放记录：\n"
+                f"最常听的歌手：{artist_summary}\n"
+                f"最常播放的歌曲：{track_summary}"
+            )
+        return reply, [], await self._music.snapshot_dto(session_id)
+
     def _record_playback(
         self, *, user_id: str | None, session_id: str, result
     ) -> None:
-        if self._history is not None and user_id and result.played_track is not None:
+        if result.played_track is None:
+            return
+        played_tracks = self._played_tracks_by_session.setdefault(session_id, [])
+        played_tracks.append(result.played_track)
+        # This is only local reference context. Bound it so a long-lived CLI
+        # process cannot grow without limit while preserving enough turns for
+        # natural “刚才那首” references.
+        del played_tracks[:-20]
+        if self._history is not None and user_id:
             self._history.add(user_id, session_id, result.played_track)
 
     async def _handle_pause(self, session_id: str) -> tuple[str, list, PlaybackStateDTO]:
@@ -555,6 +937,29 @@ class Orchestrator:
         result = await self._music.show_queue(session_id)
         return result.reply, [], result.playback
 
+    async def _handle_show_preferences(
+        self, user_id: str, session_id: str
+    ) -> tuple[str, list, PlaybackStateDTO]:
+        """Return only the user's explicitly saved long-term preferences."""
+        preferences = self._preferences.list_for_user(user_id, limit=self._max_preferences)
+        if not preferences:
+            reply = (
+                "我还没有记住你的音乐偏好。"
+                "你可以说“我喜欢周杰伦”或“我不喜欢摇滚”。"
+            )
+        else:
+            likes = [item["value"] for item in preferences if item["sentiment"] == "like"]
+            dislikes = [
+                item["value"] for item in preferences if item["sentiment"] == "dislike"
+            ]
+            lines = ["我记住的音乐偏好："]
+            if likes:
+                lines.append(f"喜欢：{'、'.join(likes)}")
+            if dislikes:
+                lines.append(f"不喜欢：{'、'.join(dislikes)}")
+            reply = "\n".join(lines)
+        return reply, [], await self._music.snapshot_dto(session_id)
+
     def _handle_remember_preference(
         self, user_id: str, intent: Intent
     ) -> tuple[str, list]:
@@ -591,6 +996,49 @@ class Orchestrator:
             return f"好的，已经忘记你关于{value}的偏好。", []
         return f"我没有记住你关于{value}的偏好。", []
 
+    def _refresh_session_summary(self, user_id: str, session_id: str) -> None:
+        """Fold older persisted turns into a bounded, auditable local recap."""
+        if self._session_summaries is None:
+            return
+        boundary_id = self._conversations.summary_boundary_id(
+            user_id, session_id, self._max_context_messages
+        )
+        if boundary_id is None:
+            return
+        existing = self._session_summaries.get(user_id, session_id)
+        summarized_through = int(existing["up_to_message_id"]) if existing else 0
+        if boundary_id <= summarized_through:
+            return
+        messages = self._conversations.messages_between(
+            user_id, session_id, after_id=summarized_through, through_id=boundary_id
+        )
+        if not messages:
+            return
+        prior = str(existing["summary"]).strip() if existing else ""
+        entries = []
+        for message in messages:
+            role = "用户" if message["role"] == "user" else "助手"
+            content = re.sub(r"\s+", " ", str(message["content"])).strip()
+            entries.append(f"{role}：{content[:160]}")
+        summary = "\n".join(part for part in (prior, *entries) if part)
+        if len(summary) > _SESSION_SUMMARY_MAX_CHARS:
+            summary = "（更早对话已压缩省略）\n" + summary[-_SESSION_SUMMARY_MAX_CHARS:]
+        self._session_summaries.upsert(user_id, session_id, summary, boundary_id)
+
+    def _history_with_session_summary(
+        self, user_id: str, session_id: str, history: list[dict[str, str]]
+    ) -> list[dict[str, str]]:
+        """Prepend a local recap without replacing the most recent raw turns."""
+        if self._session_summaries is None:
+            return history
+        stored = self._session_summaries.get(user_id, session_id)
+        if stored is None:
+            return history
+        summary = str(stored["summary"]).strip()
+        if not summary:
+            return history
+        return [{"role": "user", "content": f"[本地会话摘要]\n{summary}"}, *history]
+
     async def _handle_chat(
         self,
         user_id: str,
@@ -600,10 +1048,11 @@ class Orchestrator:
     ) -> tuple[str, list, PlaybackStateDTO]:
         preferences = self._preferences.list_for_user(user_id, limit=self._max_preferences)
         playback = await self._music.snapshot_dto(session_id)
+        llm_history = self._history_with_session_summary(user_id, session_id, history)
         try:
             reply = await self._llm.chat(
                 user_text=text,
-                history=history,
+                history=llm_history,
                 preferences=preferences,
             )
         except LLMError as exc:

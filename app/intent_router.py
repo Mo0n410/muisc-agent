@@ -52,7 +52,36 @@ _RESUME_KEYWORDS = ("继续播放", "恢复播放", "继续")
 _PAUSE_KEYWORDS = ("暂停", "停一下")
 _NOW_PLAYING_KEYWORDS = ("现在播放什么", "正在播放什么", "当前歌曲")
 _QUEUE_KEYWORDS = ("播放列表", "当前队列", "播放队列")
-_HISTORY_KEYWORDS = ("播放历史", "最近播放", "听过什么", "我听过的歌")
+_HISTORY_KEYWORDS = (
+    "播放历史",
+    "播放记录",
+    "播放记录查询",
+    "查询播放记录",
+    "查看播放记录",
+    "最近播放",
+    "听过什么",
+    "我听过的歌",
+)
+_PLAYBACK_STATS_KEYWORDS = (
+    "播放统计",
+    "听歌统计",
+    "最常听的歌手",
+    "最常听歌手",
+    "我最常听谁",
+    "我常听什么歌",
+    "我最常听的歌",
+)
+
+# Exact, explicit queries for preferences the user previously chose to save.
+# These must remain separate from open-ended recommendation requests so a
+# temporary listening request is never mistaken for durable memory.
+_PREFERENCE_QUERY_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^(?:你)?记得我喜欢什么(?:吗)?$"),
+    re.compile(r"^(?:你)?记得我的偏好(?:是什么)?(?:吗)?$"),
+    re.compile(r"^我的偏好(?:是什么)?(?:吗)?$"),
+    re.compile(r"^我(?:保存的|记住的)偏好(?:是什么)?(?:吗)?$"),
+    re.compile(r"^(?:查询|查看)(?:我的)?(?:喜好|偏好)$"),
+)
 _NEXT_KEYWORDS = ("下一首", "切下一首")
 _PREVIOUS_KEYWORDS = ("上一首", "切上一首")
 
@@ -101,12 +130,29 @@ _DISLIKE_PATTERNS = (
     re.compile(r"^我不喜欢\s*(?P<value>.+)$"),
     re.compile(r"^我不爱听\s*(?P<value>.+)$"),
     re.compile(r"^不爱听\s*(?P<value>.+)$"),
+    # These are durable self-descriptions, unlike a one-off play/search request.
+    re.compile(r"^我(?:一直|平时|通常)(?:不喜欢|不爱听|不听)\s*(?P<value>.+)$"),
     re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*(?:我)?不喜欢\s*(?P<value>.+)$"),
     re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*(?:我)?不爱听\s*(?P<value>.+)$"),
 )
 _LIKE_PATTERNS = (
+    re.compile(r"^我喜欢听\s*(?P<value>.+)$"),
     re.compile(r"^我喜欢\s*(?P<value>.+)$"),
-    re.compile(rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*我喜欢\s*(?P<value>.+)$"),
+    # These are durable self-descriptions, unlike a one-off play/search request.
+    re.compile(r"^我(?:一直|平时|通常)(?:喜欢听|喜欢|爱听)\s*(?P<value>.+)$"),
+    re.compile(
+        rf"^(?:{'|'.join(_REMEMBER_VERBS)})[\s,，]*我(?:喜欢听|喜欢|爱听)\s*(?P<value>.+)$"
+    ),
+)
+
+# A stable preference declaration can naturally be followed by a request in
+# the same utterance: "我平时喜欢听华语流行音乐，有什么合适的推荐吗？".
+# It remains a CHAT intent so the recommendation is still answered in this
+# turn, but it carries preference fields for the orchestrator to persist
+# before calling the LLM. Only durable self-descriptions are accepted here.
+_COMPOUND_PREFERENCE_CUES = ("有什么", "推荐", "安利")
+_DURABLE_LIKE_PREFIX_PATTERNS = (
+    re.compile(r"^我(?:一直|平时|通常)(?:喜欢听|喜欢|爱听)\s*(?P<value>.+)$"),
 )
 
 # Forget patterns. The whole sentence must begin with a forget verb. The
@@ -373,6 +419,22 @@ def _extract_preference_value(
     return None
 
 
+def _extract_compound_durable_like(text: str) -> str | None:
+    """Extract the durable clause before a same-turn recommendation request.
+
+    This deliberately accepts only ``我平时/一直/通常喜欢…`` forms. Regular
+    preference questions remain CHAT without fields, so they cannot pollute
+    persistent memory merely because they contain a question mark.
+    """
+    cue_positions = [
+        text.find(cue) for cue in _COMPOUND_PREFERENCE_CUES if text.find(cue) > 0
+    ]
+    if not cue_positions:
+        return None
+    prefix = text[: min(cue_positions)].rstrip("，,。；;：: \t\u3000")
+    return _extract_preference_value(prefix, _DURABLE_LIKE_PREFIX_PATTERNS)
+
+
 def _extract_forget_value(text: str) -> str | None:
     """Extract the value of an explicit ``forget X`` command.
 
@@ -439,6 +501,9 @@ class IntentRouter:
     def route(self, text: str) -> Intent:
         normalized = text.strip()
 
+        if any(pattern.fullmatch(normalized) for pattern in _PREFERENCE_QUERY_PATTERNS):
+            return Intent(type=IntentType.SHOW_PREFERENCES, raw_text=text)
+
         # ---- Forget rule (must come before remember) ----------------
         # A "forget" command is an explicit, imperative sentence starting
         # with one of the registered forget verbs. Question sentences
@@ -484,6 +549,20 @@ class IntentRouter:
                     raw_text=text,
                 )
 
+        # A durable preference may appear before a same-turn recommendation
+        # question. Keep this as CHAT so the recommendation still happens;
+        # the orchestrator persists the attached fields only after it verifies
+        # this is actually a music recommendation request.
+        compound_like = _extract_compound_durable_like(normalized)
+        if compound_like is not None:
+            return Intent(
+                type=IntentType.CHAT,
+                preference_kind=_kind_from_text(compound_like),
+                preference_value=compound_like,
+                preference_sentiment="like",
+                raw_text=text,
+            )
+
         # 3) Volume control.
         volume_match = re.search(r"音量.*?(\d{1,3})", normalized)
         if volume_match:
@@ -519,6 +598,9 @@ class IntentRouter:
 
         if any(word in normalized for word in _QUEUE_KEYWORDS):
             return Intent(type=IntentType.SHOW_QUEUE, raw_text=text)
+
+        if any(word in normalized for word in _PLAYBACK_STATS_KEYWORDS):
+            return Intent(type=IntentType.SHOW_PLAYBACK_STATS, raw_text=text)
 
         if any(word in normalized for word in _HISTORY_KEYWORDS):
             return Intent(type=IntentType.SHOW_HISTORY, raw_text=text)

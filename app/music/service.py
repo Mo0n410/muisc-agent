@@ -205,20 +205,29 @@ class MusicService:
                 break
         return resolved
 
-    async def find_playable_recommendation_alternative(
+    async def find_playable_recommendation_alternatives(
         self,
         candidates: list[tuple[str, str | None]],
         *,
+        limit: int = 1,
         exclude_track: TrackDTO | None = None,
-    ) -> TrackDTO | None:
-        """Choose a verified playable fallback for a generic recommendation.
+        exclude_tracks: list[TrackDTO] | None = None,
+        exclude_artists: set[str] | None = None,
+    ) -> list[TrackDTO]:
+        """Find distinct, verified generic-recommendation fallbacks.
 
-        When an LLM names a song version that is unavailable, the user has
-        not explicitly requested that exact song. We can therefore search the
-        named artist for another playable song instead of reporting a
-        copyright failure. For an artist-less candidate we only use its title
-        as a search query. This method never changes a session's search list.
+        This is used both when a model named an unavailable track and when it
+        supplied too few titles for a user who explicitly asked for a list.
+        Candidate artists are searched in order; every selected item has its
+        stream URL verified before it can be presented to the user.
         """
+        if limit <= 0:
+            return []
+
+        selected: list[TrackDTO] = []
+        excluded = list(exclude_tracks or [])
+        if exclude_track is not None:
+            excluded.append(exclude_track)
         for title, artist in candidates:
             query = artist.strip() if artist and artist.strip() else title.strip()
             if not query:
@@ -231,17 +240,44 @@ class MusicService:
                 )
                 continue
             for track in matches:
-                if exclude_track is not None and self._same_track_identity(
-                    track, exclude_track
-                ):
+                if self._matches_any_excluded_track(track, None, excluded):
+                    continue
+                if self._has_excluded_artist(track, exclude_artists):
                     continue
                 playable = await self._with_playable_url(track)
-                if playable is not None:
-                    return playable
-        return None
+                if playable is None:
+                    continue
+                selected.append(playable)
+                excluded.append(playable)
+                if len(selected) >= limit:
+                    return selected
+        return selected
+
+    async def find_playable_recommendation_alternative(
+        self,
+        candidates: list[tuple[str, str | None]],
+        *,
+        exclude_track: TrackDTO | None = None,
+        exclude_tracks: list[TrackDTO] | None = None,
+        exclude_artists: set[str] | None = None,
+    ) -> TrackDTO | None:
+        """Choose one verified fallback for a generic recommendation."""
+        alternatives = await self.find_playable_recommendation_alternatives(
+            candidates,
+            limit=1,
+            exclude_track=exclude_track,
+            exclude_tracks=exclude_tracks,
+            exclude_artists=exclude_artists,
+        )
+        return alternatives[0] if alternatives else None
 
     async def find_playable_alternative(
-        self, session_id: str, *, exclude_track: TrackDTO | None = None
+        self,
+        session_id: str,
+        *,
+        exclude_track: TrackDTO | None = None,
+        exclude_tracks: list[TrackDTO] | None = None,
+        exclude_artists: set[str] | None = None,
     ) -> TrackDTO | None:
         """Find a playable replacement related to the current track.
 
@@ -269,7 +305,11 @@ class MusicService:
                     )
                     continue
                 for track in matches:
-                    if self._same_track_identity(track, current):
+                    if self._matches_any_excluded_track(
+                        track, current, exclude_tracks
+                    ):
+                        continue
+                    if self._has_excluded_artist(track, exclude_artists):
                         continue
                     playable = await self._with_playable_url(track)
                     if playable is not None:
@@ -301,6 +341,33 @@ class MusicService:
     def _same_track_identity(left: TrackDTO, right: TrackDTO) -> bool:
         """Avoid replacing a song with another result for that same song."""
         return left.name.strip().casefold() == right.name.strip().casefold()
+
+    @classmethod
+    def _matches_any_excluded_track(
+        cls,
+        track: TrackDTO,
+        exclude_track: TrackDTO | None,
+        exclude_tracks: list[TrackDTO] | None,
+    ) -> bool:
+        """Whether a generic recommendation repeats one of its local referents."""
+        candidates = ([exclude_track] if exclude_track is not None else []) + (
+            exclude_tracks or []
+        )
+        return any(cls._same_track_identity(track, candidate) for candidate in candidates)
+
+    @staticmethod
+    def _has_excluded_artist(track: TrackDTO, excluded_artists: set[str] | None) -> bool:
+        """Whether ``track`` includes an artist excluded for this local turn."""
+        if not excluded_artists:
+            return False
+        normalized_excluded = {
+            artist.strip().casefold() for artist in excluded_artists if artist.strip()
+        }
+        return any(
+            artist.strip().casefold() in normalized_excluded
+            for artist in track.artists
+            if artist.strip()
+        )
 
     async def play_recommendation(
         self, session_id: str, track: TrackDTO

@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.llm.base import LLMError
-from app.llm.gemini import GeminiChatLLM
+from app.llm.gemini import SYSTEM_PROMPT, GeminiChatLLM
 
 
 def _make_response(text: str | None = None) -> MagicMock:
@@ -46,6 +46,15 @@ def _wire_client(llm: GeminiChatLLM, *, response: Any = None, side_effect: Any =
 
 
 # --------------------------------------------------------------------- happy path
+
+
+def test_system_prompt_keeps_general_assistant_questions_out_of_recommendations() -> None:
+    """Music context must not turn singer/city introductions into song lists."""
+    assert "不是只能推荐或播放音乐的播放器" in SYSTEM_PROMPT
+    assert "介绍这位歌手" in SYSTEM_PROMPT
+    assert "介绍个城市" in SYSTEM_PROMPT
+    assert "不要推荐歌曲" in SYSTEM_PROMPT
+    assert "80 个汉字以内" in SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio

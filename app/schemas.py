@@ -18,6 +18,8 @@ class IntentType(StrEnum):
     NOW_PLAYING = "now_playing"
     SHOW_QUEUE = "show_queue"
     SHOW_HISTORY = "show_history"
+    SHOW_PLAYBACK_STATS = "show_playback_stats"
+    SHOW_PREFERENCES = "show_preferences"
     REMEMBER_PREFERENCE = "remember_preference"
     FORGET_PREFERENCE = "forget_preference"
     UNKNOWN = "unknown"

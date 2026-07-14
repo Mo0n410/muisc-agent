@@ -115,6 +115,12 @@ def test_show_queue_alt(router: IntentRouter) -> None:
     assert intent.type == IntentType.SHOW_QUEUE
 
 
+def test_playback_record_query_is_not_a_play_command(router: IntentRouter) -> None:
+    intent = router.route("播放记录查询")
+    assert intent.type == IntentType.SHOW_HISTORY
+    assert intent.query is None
+
+
 def test_like_artist(router: IntentRouter) -> None:
     intent = router.route("我喜欢周杰伦")
     assert intent.type == IntentType.REMEMBER_PREFERENCE
@@ -152,6 +158,21 @@ def test_remember_like(router: IntentRouter) -> None:
     assert intent.preference_sentiment == "like"
 
 
+def test_durable_preference_with_recommendation_stays_chat_but_carries_memory(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我平时喜欢听华语流行音乐，有什么合适的推荐吗？")
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "华语流行音乐"
+    assert intent.preference_sentiment == "like"
+    assert intent.preference_kind == "genre"
+
+
+def test_query_preferences_shortcut(router: IntentRouter) -> None:
+    intent = router.route("查询喜好")
+    assert intent.type == IntentType.SHOW_PREFERENCES
+
+
 def test_chat_falls_through(router: IntentRouter) -> None:
     intent = router.route("今天心情不太好")
     assert intent.type == IntentType.CHAT
@@ -164,7 +185,6 @@ def test_chat_falls_through(router: IntentRouter) -> None:
     "text",
     [
         "你还记得我喜欢谁吗",
-        "你记得我喜欢什么吗",
         "我喜欢谁",
         "我喜欢什么",
         "你知道我喜欢谁吗",
@@ -737,3 +757,48 @@ def test_ordinal_alone_still_plays(
     assert intent.type == IntentType.PLAY, (text, intent)
     assert intent.index == expected_index, (text, intent)
     assert intent.query is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["播放统计", "听歌统计", "最常听的歌手", "我最常听谁", "我常听什么歌"],
+)
+def test_playback_statistics_queries_route_locally(
+    router: IntentRouter, text: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.SHOW_PLAYBACK_STATS
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["你记得我喜欢什么吗", "我的偏好是什么", "你记得我的偏好吗", "我保存的偏好"],
+)
+def test_explicit_preference_queries_route_locally(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.SHOW_PREFERENCES
+
+
+@pytest.mark.parametrize(
+    ("text", "sentiment", "value"),
+    [
+        ("我一直喜欢周杰伦", "like", "周杰伦"),
+        ("我平时爱听民谣", "like", "民谣"),
+        ("我通常不听金属", "dislike", "金属"),
+        ("我一直不爱听说唱", "dislike", "说唱"),
+    ],
+)
+def test_durable_preference_statements_are_saved_locally(
+    router: IntentRouter, text: str, sentiment: str, value: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.REMEMBER_PREFERENCE
+    assert intent.preference_sentiment == sentiment
+    assert intent.preference_value == value
+
+
+@pytest.mark.parametrize("text", ["给我放周杰伦", "我想听民谣", "推荐一些摇滚"])
+def test_one_off_music_requests_do_not_become_durable_preferences(
+    router: IntentRouter, text: str
+) -> None:
+    assert router.route(text).type != IntentType.REMEMBER_PREFERENCE

@@ -139,9 +139,13 @@ POST /song/url/v1
 
 ### 字段映射
 
-`get_playable_url(track_id)` 调用 `/song/url/v1`，使用 `level=standard`，并返回
-`data[0].url`。`data[0].code != 200` 或 `url` 为空时返回 `None`，由
-`MusicService` 转成「该歌曲当前不可播放」回复。
+`get_playable_url(track_id)` 调用 `/song/url/v1`，使用 `level=standard`，并携带
+`x-apicache-bypass: 1`。这是必要的：该本地服务的通用缓存键不包含 POST JSON body，连续
+不同 `id` 的 URL 请求否则可能命中同一缓存响应。
+
+客户端只返回 `data` 中 `id` 与请求的 `track_id` 精确一致的条目的 `url`。若响应没有该 ID、
+该条目的 `code != 200` 或 URL 为空，则返回 `None`，由 `MusicService` 转成「该歌曲当前不可播放」
+回复。双重保护确保异常或缓存错配不会导致界面显示一首歌、播放器却收到另一首歌的 URL。
 
 ## 6. 无登录状态下的限制
 

@@ -397,10 +397,10 @@ def test_cli_never_real_sleeps(monkeypatch: pytest.MonkeyPatch) -> None:
     assert elapsed < 1.0, f"CLI took {elapsed:.3f}s — autouse sleep fix is broken"
 
 
-def test_default_voice_record_window_is_three_seconds() -> None:
-    """The project default favors prompt short-command responses."""
+def test_default_voice_record_window_is_two_seconds() -> None:
+    """The single-shot default prioritises short-command response latency."""
     settings = Settings(_env_file=None)
-    assert settings.voice_record_seconds == 3.0
+    assert settings.voice_record_seconds == 2.0
 
 
 def test_pre_record_delay_defaults_to_zero() -> None:

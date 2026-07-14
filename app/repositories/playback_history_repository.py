@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from collections import Counter
 from datetime import UTC, datetime
 
 from app.db import Database
@@ -65,3 +66,45 @@ class PlaybackHistoryRepository:
             }
             for row in rows
         ]
+
+    def listening_stats_for_user(
+        self, user_id: str, *, limit: int = 3
+    ) -> dict[str, object]:
+        """Aggregate actual playback events for one user.
+
+        Artists on a collaboration each receive one count for that playback.
+        The result intentionally describes listening behaviour only; it never
+        creates or modifies explicit long-term preferences.
+        """
+        if limit < 1:
+            return {"total_plays": 0, "artists": [], "tracks": []}
+        rows = self._db.fetchall(
+            "SELECT track_id, track_name, artists_json FROM playback_history "
+            "WHERE user_id = ? ORDER BY id ASC",
+            (user_id,),
+        )
+        artist_counts: Counter[str] = Counter()
+        track_counts: Counter[tuple[str, str, tuple[str, ...]]] = Counter()
+        for row in rows:
+            artists = json.loads(row["artists_json"])
+            normalized_artists = tuple(
+                artist.strip() for artist in artists if isinstance(artist, str) and artist.strip()
+            )
+            for artist in normalized_artists:
+                artist_counts[artist] += 1
+            track_counts[(row["track_id"], row["track_name"], normalized_artists)] += 1
+
+        artists = [
+            {"name": name, "play_count": count}
+            for name, count in artist_counts.most_common(limit)
+        ]
+        tracks = [
+            {
+                "track_id": track_id,
+                "name": name,
+                "artists": list(track_artists),
+                "play_count": count,
+            }
+            for (track_id, name, track_artists), count in track_counts.most_common(limit)
+        ]
+        return {"total_plays": len(rows), "artists": artists, "tracks": tracks}

@@ -319,8 +319,9 @@ async def test_ducking_restores_when_tts_synthesis_fails() -> None:
 
     # TTS failed; playback was never attempted.
     assert len(player.played) == 0
-    # Volume was ducked to 20 and then restored to 60.
-    assert music.set_volume_calls == [20, 60]
+    # Ducking starts only once there is a synthesized clip ready to play, so
+    # a synthesis failure leaves background music untouched.
+    assert music.set_volume_calls == []
 
 
 @pytest.mark.asyncio
