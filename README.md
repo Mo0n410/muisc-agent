@@ -202,13 +202,13 @@ python -m app.voice_cli --once --duration 4 --device 1
 
 CLI 仅输出识别文字，**不执行任何音乐动作**。未检测到语音时退出码 2。
 
-### 助手模式（阶段二第二批）
+### 助手模式
 
 ```bash
 python -m app.voice_cli --assistant
 ```
 
-`--once` 与 `--assistant` 互斥，必选其一；缺失或同时给两个都被 argparse 拒绝。
+`--once`、`--assistant` 与 `--continuous` 三者互斥，必须选择其一；缺失或同时给多个都被 argparse 拒绝。
 
 助手模式是 push-to-talk 循环：
 
@@ -228,6 +228,32 @@ CLI 命令：
 | `/new` | 切换 session_id，长期偏好按 user_id 共享 |
 | `/quit` | 退出，调用 `runtime.close()` |
 
+### 持续语音模式（阶段四首版）
+
+```bash
+python -m app.voice_cli --continuous
+```
+
+该模式不使用唤醒词。模型和运行时初始化完成后，按一次空回车，助手播放一次开始提示音，随后持续执行：
+
+```text
+监听一句 -> 自动端点结束 -> VAD / ASR -> Orchestrator -> 完整 TTS 播报 -> 自动重新监听
+```
+
+- 首版为半双工：播报期间不监听，不支持语音打断；
+- 仅支持 `Ctrl+C` 退出；开始后不支持文本输入、`/new`、`/state` 或 `/quit`；
+- 使用只针对连续模式的严格近讲起始门：`150ms` 连续音量、绝对 RMS 阈值 `0.018`、自适应噪声门 `3.5x`，
+  用于降低电视、旁人说话、系统通知、耳机线摩擦和键盘敲击造成的误触发；
+- 未通过起始门时静默重试，不调用 ASR、Orchestrator 或 TTS，默认也不归档 WAV；校准时可临时设
+  `VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true`，终端会显示拒绝原因与输入 WAV 路径，可回听被拒绝的原始/处理后音频；
+- 已确认开口但 VAD/ASR 失败时输出一行错误后继续监听，保留该录音用于诊断；麦克风或语音依赖不可用时退出；
+- 当前面向耳机输入和播放。不暂停音乐，也没有 AEC；扬声器外放支持留待 AEC 完成后处理。
+
+上述阈值由 `.env` 中的 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、
+`VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD`、`VOICE_CONTINUOUS_ENDPOINT_NOISE_MULTIPLIER` 控制，默认值分别为
+`0.15`、`0.018`、`3.5`，不会影响 `--assistant`。环境声仍误触发时，优先逐步提高连续模式专用的能量阈值或连续时长；
+近讲语音被漏掉时再逐步降低。
+
 退出码：
 
 - `0` 正常；
@@ -244,4 +270,4 @@ CLI 命令：
 - SenseVoiceSmall 在当前机器 CPU 推理约 0.4 秒/短句。
 - MPS 虽可运行 FunASR 但实测更慢，默认 CPU。
 - 用户录音通过 `tempfile.TemporaryDirectory` 暂存，完成后自动删除；不在仓库或 `data/` 下落地。
-- 本批 `voice_cli` 不实现 TTS、KWS、AEC、流式监听、音乐 ducking 或自动下一首。
+- 当前 `voice_cli` 不实现 KWS、AEC、流式 ASR、播报打断或自动下一首；`--continuous` 是无唤醒词的半双工端点监听。

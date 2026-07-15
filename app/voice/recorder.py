@@ -50,6 +50,7 @@ class AudioRecorder(Protocol):
         min_speech_seconds: float,
         energy_threshold: float,
         start_speech_seconds: float,
+        noise_multiplier: float | None,
         chunk_ms: int,
         preroll_ms: int,
     ) -> AudioBuffer: ...
@@ -99,11 +100,17 @@ class SoundDeviceRecorder:
             noise_multiplier=noise_multiplier,
         )
         self._last_raw_buffer: AudioBuffer | None = None
+        self._last_endpoint_speech_detected = False
 
     @property
     def last_raw_buffer(self) -> AudioBuffer | None:
         """The raw counterpart of the latest endpointed processed capture."""
         return self._last_raw_buffer
+
+    @property
+    def last_endpoint_speech_detected(self) -> bool:
+        """Whether the latest endpointed capture confirmed an utterance start."""
+        return self._last_endpoint_speech_detected
 
     async def record(self, duration_seconds: float) -> AudioBuffer:
         if duration_seconds <= 0:
@@ -231,6 +238,7 @@ class SoundDeviceRecorder:
         min_speech_seconds: float,
         energy_threshold: float,
         start_speech_seconds: float = 0.0,
+        noise_multiplier: float | None = None,
         chunk_ms: int,
         preroll_ms: int,
     ) -> AudioBuffer:
@@ -253,11 +261,15 @@ class SoundDeviceRecorder:
             raise ValueError("start_speech_seconds must be >= 0")
         if not 0 < energy_threshold <= 1:
             raise ValueError("energy_threshold must be in (0, 1]")
+        if noise_multiplier is not None and noise_multiplier < 1:
+            raise ValueError("noise_multiplier must be >= 1")
         if chunk_ms <= 0:
             raise ValueError("chunk_ms must be > 0")
         if preroll_ms < 0:
             raise ValueError("preroll_ms must be >= 0")
 
+        self._last_endpoint_speech_detected = False
+        self._last_raw_buffer = None
         sd = _import_sounddevice()
         try:
             sd.check_input_settings(
@@ -333,7 +345,9 @@ class SoundDeviceRecorder:
                         # keep low-level tail noise from being amplified into
                         # apparent continuing speech.
                         rms = self._preprocessor.endpoint_rms()
-                        threshold = self._preprocessor.speech_threshold(energy_threshold)
+                        threshold = self._preprocessor.speech_threshold(
+                            energy_threshold, noise_multiplier=noise_multiplier
+                        )
                         is_speech = rms >= threshold
 
                         if not started:
@@ -343,6 +357,7 @@ class SoundDeviceRecorder:
                                 candidate_frames += block.shape[0]
                                 if candidate_frames >= start_speech_frames:
                                     started = True
+                                    self._last_endpoint_speech_detected = True
                                     processed_chunks.extend(preroll_processed)
                                     raw_chunks.extend(preroll_raw)
                                     processed_chunks.extend(candidate_processed)

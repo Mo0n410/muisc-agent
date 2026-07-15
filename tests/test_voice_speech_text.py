@@ -33,3 +33,15 @@ def test_long_chat_reply_is_truncated_at_a_natural_boundary() -> None:
     reply = "这是第一句，已经讲完。第二句内容很长，需要继续说明很多细节，超过播报上限以后不应继续朗读。"
 
     assert prepare_speech_text(reply, max_chars=18) == "这是第一句，已经讲完。"
+
+
+def test_default_preserves_a_complete_story_under_two_hundred_characters() -> None:
+    reply = (
+        "从前，有一只住在森林里的小松鼠，它总是在秋天把松果藏在不同的树洞里。"
+        "可到了冬天，它常常忘记藏在哪儿。结果，这些被遗忘的松果在春天长成了新的松树。"
+        "你看，有时候小小的糊涂，也会带来美好的意外呢。"
+    )
+
+    assert len(reply) > 60
+    assert len(reply) < 200
+    assert prepare_speech_text(reply) == reply

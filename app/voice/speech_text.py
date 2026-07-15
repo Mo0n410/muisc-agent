@@ -22,7 +22,7 @@ _EMOJI_RE = re.compile(r"[\U00010000-\U0010ffff]")
 _MULTI_SPACE_RE = re.compile(r"\s+")
 
 
-def prepare_speech_text(reply: str, *, max_chars: int = 60) -> str:
+def prepare_speech_text(reply: str, *, max_chars: int = 200) -> str:
     """Return a short TTS rendering of an assistant reply.
 
     ``reply`` itself is deliberately untouched.  The transformation only

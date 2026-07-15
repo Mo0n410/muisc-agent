@@ -56,6 +56,16 @@ class Settings(BaseSettings):
     voice_endpoint_noise_multiplier: float = Field(default=3.0, ge=1, le=20)
     voice_endpoint_chunk_ms: int = Field(default=50, ge=10, le=500)
     voice_endpoint_preroll_ms: int = Field(default=400, ge=0, le=1000)
+    # ``--continuous`` is intentionally stricter than push-to-talk because
+    # its microphone is open between turns. These near-field gates reduce
+    # false starts from nearby conversations, TV audio, and short handling
+    # noise without making ``--assistant`` less responsive.
+    voice_continuous_endpoint_start_speech_seconds: float = Field(
+        default=0.15, gt=0, le=2
+    )
+    voice_continuous_endpoint_energy_threshold: float = Field(default=0.018, gt=0, le=1)
+    voice_continuous_endpoint_noise_multiplier: float = Field(default=3.5, ge=1, le=20)
+    voice_continuous_save_rejected_capture: bool = Field(default=False)
     # Lightweight local preprocessing runs before endpointing, VAD and ASR.
     # It is intentionally configurable for calibration with saved recordings.
     voice_noise_suppression: bool = Field(default=True)
@@ -86,7 +96,7 @@ class Settings(BaseSettings):
     minimax_tts_read_timeout_seconds: float = Field(default=20.0, gt=0, le=120)
     # Maximum characters sent to TTS per reply. The terminal retains the full
     # response; this cap applies only to spoken output.
-    voice_tts_max_chars: int = Field(default=60, ge=20, le=300)
+    voice_tts_max_chars: int = Field(default=200, ge=20, le=300)
     voice_ducking_volume: int = Field(default=20, ge=0, le=100)
     # Pause after streaming TTS playback completes so a Bluetooth audio device
     # has time to reset its routing state before MPV resumes at the original

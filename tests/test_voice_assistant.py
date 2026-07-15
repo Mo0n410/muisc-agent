@@ -192,10 +192,12 @@ def test_correct_voice_transcript_only_changes_confirmed_homophone() -> None:
 # ---------------------------------------------------------------- argparse / modes
 
 
-def test_once_and_assistant_are_mutually_exclusive() -> None:
+def test_voice_modes_are_mutually_exclusive() -> None:
     parser = vc._build_arg_parser()
     with pytest.raises(SystemExit):
         parser.parse_args(["--once", "--assistant"])
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--assistant", "--continuous"])
     with pytest.raises(SystemExit):
         parser.parse_args([])  # neither set
 
@@ -214,6 +216,18 @@ def test_assistant_alone_is_accepted() -> None:
     )
     assert args.assistant is True
     assert args.once is False
+    assert args.user_id == "alice"
+    assert args.session_id == "sess-1"
+
+
+def test_continuous_alone_is_accepted() -> None:
+    parser = vc._build_arg_parser()
+    args = parser.parse_args(
+        ["--continuous", "--user-id", "alice", "--session-id", "sess-1"]
+    )
+    assert args.continuous is True
+    assert args.once is False
+    assert args.assistant is False
     assert args.user_id == "alice"
     assert args.session_id == "sess-1"
 
@@ -251,6 +265,196 @@ def test_once_does_not_build_application_runtime(
 
 
 # ---------------------------------------------------------------- --assistant happy path
+
+
+# ---------------------------------------------------------------- --continuous
+
+
+@pytest.mark.asyncio
+async def test_continuous_retries_silence_then_handles_voice_and_stops_on_device_error(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Continuous mode begins once, ignores silent endpoint timeouts, and
+    closes its long-lived runtime when the microphone becomes unavailable.
+    """
+    from app.voice import NoSpeechDetected, VoiceDeviceError
+    from app.voice.models import TranscriptionResult
+
+    runtime = _FakeRuntime()
+    events: list[str] = []
+
+    class _ContinuousPipeline:
+        last_endpoint_speech_detected = False
+        last_recording_path = None
+
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def capture_and_transcribe(
+            self,
+            duration_seconds: float,
+            *,
+            archive_silence: bool = True,
+            require_endpoint_speech: bool = False,
+            endpoint_start_speech_seconds: float | None = None,
+            endpoint_energy_threshold: float | None = None,
+            endpoint_noise_multiplier: float | None = None,
+        ) -> Any:
+            self.calls += 1
+            assert archive_silence is False
+            assert require_endpoint_speech is True
+            assert endpoint_start_speech_seconds == 0.15
+            assert endpoint_energy_threshold == 0.018
+            assert endpoint_noise_multiplier == 3.5
+            if self.calls == 1:
+                self.last_endpoint_speech_detected = False
+                raise NoSpeechDetected("quiet room")
+            if self.calls == 2:
+                self.last_endpoint_speech_detected = True
+                return TranscriptionResult.from_raw(
+                    "<|zh|><|NEUTRAL|>你好。", text="你好。", inference_seconds=0.0
+                )
+            raise VoiceDeviceError("device disconnected")
+
+    pipeline = _ContinuousPipeline()
+
+    async def _reader() -> str:
+        events.append("enter")
+        return ""
+
+    async def _announce(_settings: Any) -> None:
+        events.append("announce")
+
+    monkeypatch.setattr(vc, "_build_pipeline", lambda settings: pipeline)
+    monkeypatch.setattr(vc, "build_application_runtime", AsyncMock(return_value=runtime))
+    monkeypatch.setattr(vc, "_announce_recording_start", _announce)
+
+    settings = vc.get_settings().model_copy(
+        update={
+            "voice_continuous_save_rejected_capture": False,
+            "voice_bluetooth_restore_delay": 0,
+        }
+    )
+    rc = await vc._run_continuous(
+        settings,
+        "u1",
+        "s1",
+        input_reader=_reader,
+        tts_synthesizer=_FakeTTS(),
+        audio_player=_FakeAudioPlayer(),
+    )
+
+    assert rc == vc.EXIT_DEVICE
+    assert events == ["enter", "announce"]
+    assert pipeline.calls == 3
+    runtime.orchestrator.handle.assert_awaited_once_with("u1", "s1", "你好")
+    runtime.close.assert_awaited_once()
+    out = capsys.readouterr().out
+    assert "没有检测到语音" not in out
+    assert "识别结果：你好。" in out
+    assert "麦克风设备不可用或参数不被支持" in out
+    assert out.count("正在监听...") == 2
+
+
+@pytest.mark.asyncio
+async def test_continuous_does_not_start_recording_until_bare_enter(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Text before the first Enter is only a start prompt, never a text turn."""
+    runtime = _FakeRuntime()
+
+    class _DeviceFailurePipeline:
+        async def capture_and_transcribe(
+            self, duration_seconds: float, **_kwargs: Any
+        ) -> Any:
+            from app.voice import VoiceDeviceError
+
+            raise VoiceDeviceError("no microphone")
+
+    inputs = iter(["start", ""])
+
+    async def _reader() -> str:
+        return next(inputs)
+
+    monkeypatch.setattr(vc, "_build_pipeline", lambda settings: _DeviceFailurePipeline())
+    monkeypatch.setattr(vc, "build_application_runtime", AsyncMock(return_value=runtime))
+    monkeypatch.setattr(vc, "_announce_recording_start", AsyncMock())
+
+    rc = await vc._run_continuous(
+        vc.get_settings(), "u1", "s1", input_reader=_reader
+    )
+
+    assert rc == vc.EXIT_DEVICE
+    assert runtime.orchestrator.handle.await_count == 0
+    runtime.close.assert_awaited_once()
+    assert "连续语音模式只能按回车开始" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_continuous_debug_reports_rejected_capture_path(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """Rejected candidates remain silent unless explicit calibration is enabled."""
+    from app.voice import NoSpeechDetected
+
+    runtime = _FakeRuntime()
+    recording = tmp_path / "input-rejected.wav"
+
+    class _RejectedPipeline:
+        last_endpoint_speech_detected = False
+        last_recording_path = recording
+
+        async def capture_and_transcribe(
+            self, duration_seconds: float, **_kwargs: Any
+        ) -> Any:
+            raise NoSpeechDetected("endpoint rejected")
+
+    settings = vc.get_settings().model_copy(
+        update={"voice_continuous_save_rejected_capture": True}
+    )
+    # Exercise the turn directly so the assertion is independent of the loop.
+    visible = await vc._continuous_turn(
+        _RejectedPipeline(),
+        runtime,
+        settings,
+        "u1",
+        "s1",
+        tts_synthesizer=object(),
+        audio_player=object(),
+    )
+
+    assert visible is False
+    out = capsys.readouterr().out
+    assert str(recording) in out
+    assert "调试：未确认近讲语音，已跳过识别。" in out
+    runtime.orchestrator.handle.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_continuous_stops_after_recording_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unusable microphone buffer is fatal rather than a tight retry loop."""
+    from app.voice import VoiceRecordingError
+
+    runtime = _FakeRuntime()
+
+    class _BrokenPipeline:
+        async def capture_and_transcribe(
+            self, duration_seconds: float, **_kwargs: Any
+        ) -> Any:
+            raise VoiceRecordingError("invalid input frames")
+
+    monkeypatch.setattr(vc, "_build_pipeline", lambda settings: _BrokenPipeline())
+    monkeypatch.setattr(vc, "build_application_runtime", AsyncMock(return_value=runtime))
+    monkeypatch.setattr(vc, "_announce_recording_start", AsyncMock())
+
+    rc = await vc._run_continuous(
+        vc.get_settings(), "u1", "s1", input_reader=AsyncMock(return_value="")
+    )
+
+    assert rc == vc.EXIT_RUNTIME
+    runtime.close.assert_awaited_once()
 
 
 def test_assistant_builds_voice_pipeline_once(

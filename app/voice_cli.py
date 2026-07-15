@@ -1,4 +1,4 @@
-"""Voice CLI: diagnostic mode (``--once``) and assistant mode (``--assistant``).
+"""Voice CLI: diagnostic, push-to-talk, and continuous assistant modes.
 
 Diagnostic mode (``--once``) is a one-shot capture that prints the
 transcript and exits without touching the orchestrator.
@@ -9,6 +9,11 @@ Each Enter press triggers a single recording; the recognised text is
 forwarded to the orchestrator and the assistant's reply is printed.
 Runtime and MPV stay alive across turns so a play command keeps
 playing after the loop iteration.
+
+Continuous mode (``--continuous``) starts after one Enter press, then runs a
+half-duplex voice conversation: listen for one utterance, process and speak
+the reply, then listen again. It deliberately has no wake-word or barge-in
+support in this first Phase 4 slice.
 
 The CLI is intentionally tolerant of missing optional dependencies:
 the heavy voice extras (``numpy`` / ``sounddevice`` / ``scipy`` /
@@ -70,6 +75,13 @@ EXIT_RUNTIME = 6
 EXIT_STARTUP_ERROR = 7
 
 
+class _ContinuousVoiceFatal(Exception):
+    """Stop continuous mode after a microphone or dependency failure."""
+
+    def __init__(self, exit_code: int) -> None:
+        self.exit_code = exit_code
+
+
 # Optional visible delay before capture. Push-to-talk starts immediately by
 # default so short commands do not pay an unnecessary two-second penalty.
 # Kept module-level so tests and local experiments can monkeypatch it.
@@ -104,9 +116,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.voice_cli",
         description=(
-            "Phase 2 voice CLI. Choose one of two modes: "
+            "Voice CLI. Choose one of three modes: "
             "``--once`` (single-shot capture) or ``--assistant`` "
-            "(push-to-talk that drives the ApplicationRuntime orchestrator)."
+            "(push-to-talk), or ``--continuous`` (half-duplex continuous voice)."
         ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -120,6 +132,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Push-to-talk loop that forwards each transcript to the "
         "ApplicationRuntime.orchestrator.",
+    )
+    mode.add_argument(
+        "--continuous",
+        action="store_true",
+        help="After one Enter, continuously run half-duplex voice turns until Ctrl+C.",
     )
     parser.add_argument(
         "--duration",
@@ -345,30 +362,21 @@ async def _run_once(settings: Settings) -> int:
     return EXIT_OK
 
 
-# ---------------------------------------------------------------- --assistant
+# ---------------------------------------------------------------- assistant sessions
 
 
-async def _run_assistant(
+async def _start_assistant_session(
     settings: Settings,
-    user_id: str,
-    session_id: str,
-    input_reader: Callable[[], Awaitable[str]] | None = None,
     tts_synthesizer: Any | None = None,
     audio_player: Any | None = None,
-) -> int:
-    """Push-to-talk loop that drives the orchestrator.
-
-    The pipeline and the runtime are both built exactly once and stay
-    alive for the lifetime of the loop. Single-turn failures (VAD
-    miss, ASR error, orchestrator exception) print a friendly line and
-    continue; the loop only terminates on ``/quit`` or ``Ctrl+C``.
-    """
+) -> tuple[int, tuple[Any, Any, Any, Any] | None]:
+    """Build the voice pipeline, application runtime, and TTS adapters once."""
     try:
         pipeline = _build_pipeline(settings)
     except VoiceError as exc:
         message, code = _format_error(exc)
         print(message)
-        return code
+        return code, None
 
     print("正在加载语音识别模型...")
     try:
@@ -379,7 +387,7 @@ async def _run_assistant(
         # Startup is fail-fast: do not construct the runtime or enter the
         # input loop when local speech recognition cannot be initialized.
         print(f"语音助手启动失败：{exc}")
-        return EXIT_STARTUP_ERROR
+        return EXIT_STARTUP_ERROR, None
 
     # The runtime builder is bound at module import time so tests can
     # ``monkeypatch.setattr(vc_mod, "build_application_runtime",
@@ -400,7 +408,7 @@ async def _run_assistant(
         # voice-pipeline state is not owned by the ApplicationRuntime
         # and does not need explicit cleanup.
         print(f"语音助手启动失败：{exc}")
-        return EXIT_STARTUP_ERROR
+        return EXIT_STARTUP_ERROR, None
 
     # TTS adapter + local audio player. These are injected so the test suite
     # can swap them out with fakes; production uses MiniMax streaming PCM.
@@ -427,6 +435,36 @@ async def _run_assistant(
             )
         if audio_player is None:
             audio_player = VoiceAudioPlayer()
+
+    return EXIT_OK, (pipeline, runtime, tts_synthesizer, audio_player)
+
+
+# ---------------------------------------------------------------- --assistant
+
+
+async def _run_assistant(
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+    input_reader: Callable[[], Awaitable[str]] | None = None,
+    tts_synthesizer: Any | None = None,
+    audio_player: Any | None = None,
+) -> int:
+    """Run the terminal push-to-talk assistant loop.
+
+    The pipeline and the runtime are both built exactly once and stay
+    alive for the lifetime of the loop. Single-turn failures (VAD
+    miss, ASR error, orchestrator exception) print a friendly line and
+    continue; the loop only terminates on ``/quit`` or ``Ctrl+C``.
+    """
+    code, session = await _start_assistant_session(
+        settings,
+        tts_synthesizer=tts_synthesizer,
+        audio_player=audio_player,
+    )
+    if session is None:
+        return code
+    pipeline, runtime, tts_synthesizer, audio_player = session
 
     print("语音音乐助手已启动")
     print(f"user_id = {user_id}")
@@ -489,6 +527,145 @@ async def _run_assistant(
 
     print("\n再见。")
     return EXIT_OK
+
+
+# ---------------------------------------------------------------- --continuous
+
+
+async def _run_continuous(
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+    input_reader: Callable[[], Awaitable[str]] | None = None,
+    tts_synthesizer: Any | None = None,
+    audio_player: Any | None = None,
+) -> int:
+    """Run a half-duplex, no-wake-word continuous voice conversation.
+
+    The caller presses Enter once after startup. Each later turn is driven by
+    endpointing: no confirmed speech retries silently, while successful and
+    recoverable failed turns return to listening after their terminal output.
+    Ctrl+C is the only exit path after listening has begun.
+    """
+    code, session = await _start_assistant_session(
+        settings,
+        tts_synthesizer=tts_synthesizer,
+        audio_player=audio_player,
+    )
+    if session is None:
+        return code
+    pipeline, runtime, tts_synthesizer, audio_player = session
+    reader = input_reader if input_reader is not None else await _default_input_reader()
+
+    print("连续语音模式已启动")
+    print(f"user_id = {user_id}")
+    print(f"session_id = {session_id}")
+    print("按回车开始持续监听；开始后使用 Ctrl+C 退出。")
+
+    try:
+        while True:
+            try:
+                line = await reader()
+            except EOFError:
+                return EXIT_OK
+            except asyncio.CancelledError:
+                raise
+            if not (line or "").strip():
+                break
+            print("连续语音模式只能按回车开始；开始后使用 Ctrl+C 退出。")
+
+        await _announce_recording_start(settings)
+        print("正在监听...")
+        while True:
+            visible = await _continuous_turn(
+                pipeline,
+                runtime,
+                settings,
+                user_id,
+                session_id,
+                tts_synthesizer=tts_synthesizer,
+                audio_player=audio_player,
+            )
+            if visible:
+                print("正在监听...")
+    except _ContinuousVoiceFatal as exc:
+        return exc.exit_code
+    finally:
+        await runtime.close()
+
+
+async def _continuous_turn(
+    pipeline: VoicePipeline,
+    runtime: Any,
+    settings: Settings,
+    user_id: str,
+    session_id: str,
+    *,
+    tts_synthesizer: Any,
+    audio_player: Any,
+) -> bool:
+    """Run one continuous-mode turn and report whether it printed output."""
+    from app.voice import VoiceDependencyError, VoiceDeviceError, VoiceRecordingError
+
+    turn_started = time.perf_counter()
+    capture_started = time.perf_counter()
+    try:
+        result = await pipeline.capture_and_transcribe(
+            settings.voice_record_seconds,
+            archive_silence=settings.voice_continuous_save_rejected_capture,
+            require_endpoint_speech=True,
+            endpoint_start_speech_seconds=(
+                settings.voice_continuous_endpoint_start_speech_seconds
+            ),
+            endpoint_energy_threshold=settings.voice_continuous_endpoint_energy_threshold,
+            endpoint_noise_multiplier=settings.voice_continuous_endpoint_noise_multiplier,
+        )
+    except NoSpeechDetected:
+        if not bool(getattr(pipeline, "last_endpoint_speech_detected", False)):
+            if settings.voice_continuous_save_rejected_capture:
+                _print_saved_recording_path(pipeline)
+                print("调试：未确认近讲语音，已跳过识别。")
+            return False
+        _print_saved_recording_path(pipeline)
+        print("没有检测到语音。")
+        return True
+    except (VoiceDeviceError, VoiceDependencyError, VoiceRecordingError) as exc:
+        message, code = _format_error(exc)
+        print(message)
+        raise _ContinuousVoiceFatal(code) from exc
+    except VoiceError as exc:
+        _print_saved_recording_path(pipeline)
+        message, _code = _format_error(exc)
+        print(message)
+        return True
+    except Exception as exc:  # noqa: BLE001
+        _print_saved_recording_path(pipeline)
+        print(f"语音链路异常：{exc}")
+        return True
+
+    _print_saved_recording_path(pipeline)
+    capture_elapsed = time.perf_counter() - capture_started
+    capture_seconds, recognition_seconds = _pipeline_stage_timings(
+        pipeline, fallback_total_seconds=capture_elapsed
+    )
+    normalized = _correct_voice_transcript(_normalize_transcript(result.text))
+    if not normalized:
+        return False
+
+    print(f"识别结果：{result.text}")
+    await _handle_assistant_text(
+        runtime,
+        settings,
+        user_id,
+        session_id,
+        normalized,
+        capture_seconds=capture_seconds,
+        recognition_seconds=recognition_seconds,
+        turn_started=turn_started,
+        tts_synthesizer=tts_synthesizer,
+        audio_player=audio_player,
+    )
+    return True
 
 
 _ASSISTANT_HELP = """命令：
@@ -945,6 +1122,14 @@ def main(argv: list[str] | None = None) -> int:
         session_id = args.session_id or f"s-{uuid.uuid4().hex[:8]}"
         try:
             return asyncio.run(_run_assistant(settings, user_id, session_id))
+        except KeyboardInterrupt:
+            print("\n已取消。")
+            return EXIT_OK
+    if args.continuous:
+        user_id = args.user_id or "default-user"
+        session_id = args.session_id or f"s-{uuid.uuid4().hex[:8]}"
+        try:
+            return asyncio.run(_run_continuous(settings, user_id, session_id))
         except KeyboardInterrupt:
             print("\n已取消。")
             return EXIT_OK

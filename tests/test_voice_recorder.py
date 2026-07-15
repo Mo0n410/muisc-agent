@@ -195,6 +195,44 @@ async def test_endpoint_capture_requires_continuous_speech_before_starting(
 
 
 @pytest.mark.asyncio
+async def test_endpoint_capture_rejects_short_transients_with_strict_continuous_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Continuous mode rejects short transients before a near-mic utterance."""
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1_200
+    stream = _FakeInputStream(
+        [
+            np.full((frames, 1), 0.08, dtype=np.float32),
+            np.full((frames, 1), 0.08, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.full((frames, 1), 0.08, dtype=np.float32),
+            np.full((frames, 1), 0.08, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+        ]
+    )
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+
+    recorder = SoundDeviceRecorder(sample_rate=24_000, channels=1)
+    buffer = await recorder.record_until_silence(
+        max_duration_seconds=2.0,
+        start_timeout_seconds=0.25,
+        silence_seconds=0.1,
+        min_speech_seconds=0.1,
+        start_speech_seconds=0.15,
+        energy_threshold=0.018,
+        noise_multiplier=3.5,
+        chunk_ms=50,
+        preroll_ms=150,
+    )
+
+    assert recorder.last_endpoint_speech_detected is False
+    assert buffer.samples.shape == (frames * 6,)
+    fake_sd.InputStream.assert_called_once()
+
+
+@pytest.mark.asyncio
 async def test_endpoint_capture_ignores_isolated_tail_noise(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

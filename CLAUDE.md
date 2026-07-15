@@ -281,8 +281,9 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
   但本轮若已成功启动/切换/恢复歌曲，`MusicService` 会先作内部临时暂停，等完整 TTS 播报（含蓝牙恢复延迟）结束才恢复，
   从而保证“正在播放”提示不与歌曲重叠。该临时暂停不产生用户可见的“已暂停”回复、不写历史，也不会作用于普通聊天播报；
 - Gemini 普通回复目标控制在 50 个汉字以内，减少 TTS 合成与播报时长；终端仍显示完整回复，但 TTS 使用
-  `prepare_speech_text()` 的播报专用精简文本，默认最多 `VOICE_TTS_MAX_CHARS=60`：多首列表只读选择提示，
-  推荐/播放提示优先读歌名，冗长歌手与版本信息不逐项朗读。英文与外语歌名保留原样，交由同一 MiniMax 音色处理；
+  `prepare_speech_text()` 的播报专用文本，默认最多 `VOICE_TTS_MAX_CHARS=200`：多首列表只读选择提示，
+  推荐/播放提示优先读歌名，冗长歌手与版本信息不逐项朗读；普通聊天、故事和知识回答在该上限内完整播报。
+  英文与外语歌名保留原样，交由同一 MiniMax 音色处理；
 - `--once` 输出采集/识别总耗时；assistant 每轮播报完成后输出采集/识别、业务处理、
   TTS 合成、TTS 播放和端到端总耗时，便于区分录音、LLM/音乐源和 TTS 的瓶颈；
 - `--assistant` 支持混合输入：空回车开始一轮语音采集；在 `你>` 后直接键入任意非命令文字则直接
@@ -290,9 +291,18 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
   `user_id/session_id` 下共用会话上下文、待确认歌曲、偏好和播放历史。只有语音路径额外受到
   endpointing、VAD、ASR 与识别文本清洗影响，因此应使用同一用户和 session 的键入文本作为业务逻辑对照。
 
-这不是阶段四的持续监听、唤醒词或流式 ASR：用户仍需按空回车开始一轮语音输入。真实设备上若环境噪声
-被误判为语音，可上调 `VOICE_ENDPOINT_ENERGY_THRESHOLD`；若说话尾音被截断，可提高
-`VOICE_ENDPOINT_SILENCE_SECONDS`。
+阶段四已提供 `--continuous` 的无唤醒词半双工监听首版：启动完成后按一次空回车，首轮提示音后自动持续执行
+“监听一句 -> 端点/VAD/ASR -> 业务处理 -> 完整 TTS 播报 -> 自动重听”。播报中不监听、不支持打断；启动后只能以
+`Ctrl+C` 退出，不接受键入文本或 `/new`、`/state`、`/quit`。从未检测到开口的超时会静默重试，既不调用
+ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近讲起始门：默认连续 `150ms`、绝对 RMS
+阈值 `0.018`、自适应噪声门 `3.5x`，由 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、
+`VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD`、`VOICE_CONTINUOUS_ENDPOINT_NOISE_MULTIPLIER` 调整，且绝不影响
+`--assistant` 的 `VOICE_ENDPOINT_*` 参数。仅调试校准时可设
+`VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true`，保存被该门拒绝的输入/处理后 WAV，并在终端输出输入 WAV 路径和拒绝原因；默认关闭以免环境候选积累文件。
+端点已确认用户开口后的 VAD/ASR 失败会保留诊断录音并显示一行错误后继续。麦克风设备或语音依赖错误则结束连续模式。
+当前目标设备为耳机输入和播放，不暂停音乐、未实现 AEC；扬声器外放必须等 AEC 接入和实际环境验收后再支持。
+真实设备上若连续模式仍被环境声触发，优先提高 `VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD` 或
+`VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`；若近讲语音被拒绝，再逐步降低这些连续模式专用值。
 
 ### 测试状态
 
@@ -434,6 +444,7 @@ pytest -q
 ```bash
 python -m app.voice_cli --once
 python -m app.voice_cli --assistant
+python -m app.voice_cli --continuous
 ```
 
 MiniMax 真实听感与流式首包测试使用固定会话的 `--assistant`，输入一条简短中文、中英混读和播放确认语句。

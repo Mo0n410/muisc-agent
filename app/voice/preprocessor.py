@@ -29,7 +29,9 @@ class AudioPreprocessor(Protocol):
     def observe_background(self, rms: float) -> None:
         """Update the background-noise estimate using a non-speech block."""
 
-    def speech_threshold(self, absolute_threshold: float) -> float:
+    def speech_threshold(
+        self, absolute_threshold: float, *, noise_multiplier: float | None = None
+    ) -> float:
         """Return the current endpoint threshold for a processed RMS value."""
 
 
@@ -92,10 +94,15 @@ class AdaptiveAudioPreprocessor:
         alpha = 0.08 if value > self._noise_floor else 0.24
         self._noise_floor += alpha * (value - self._noise_floor)
 
-    def speech_threshold(self, absolute_threshold: float) -> float:
+    def speech_threshold(
+        self, absolute_threshold: float, *, noise_multiplier: float | None = None
+    ) -> float:
+        multiplier = self._noise_multiplier if noise_multiplier is None else noise_multiplier
+        if multiplier < 1:
+            raise ValueError("noise_multiplier must be >= 1")
         threshold = float(absolute_threshold)
         if self._noise_floor is not None:
-            threshold = max(threshold, self._noise_floor * self._noise_multiplier)
+            threshold = max(threshold, self._noise_floor * multiplier)
         return min(threshold, 1.0)
 
     def endpoint_rms(self) -> float:

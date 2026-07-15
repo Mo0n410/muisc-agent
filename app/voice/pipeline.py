@@ -114,6 +114,7 @@ class VoicePipeline:
         self._save_processed_recordings = bool(save_processed_recordings)
         self._last_recording_path: Path | None = None
         self._last_timing = VoicePipelineTiming()
+        self._last_endpoint_speech_detected = False
 
     @property
     def last_recording_path(self) -> Path | None:
@@ -124,6 +125,11 @@ class VoicePipeline:
     def last_timing(self) -> VoicePipelineTiming:
         """Measured capture and recognition durations for the latest turn."""
         return self._last_timing
+
+    @property
+    def last_endpoint_speech_detected(self) -> bool:
+        """Whether endpointing confirmed speech during the latest capture."""
+        return self._last_endpoint_speech_detected
 
     async def warm_up(self) -> None:
         """Load VAD and ASR models without opening the microphone.
@@ -140,8 +146,22 @@ class VoicePipeline:
     async def capture_and_transcribe(
         self,
         duration_seconds: float,
+        *,
+        archive_silence: bool = True,
+        require_endpoint_speech: bool = False,
+        endpoint_start_speech_seconds: float | None = None,
+        endpoint_energy_threshold: float | None = None,
+        endpoint_noise_multiplier: float | None = None,
     ) -> TranscriptionResult:
+        if endpoint_start_speech_seconds is not None and endpoint_start_speech_seconds <= 0:
+            raise ValueError("endpoint_start_speech_seconds must be > 0")
+        if endpoint_energy_threshold is not None and not 0 < endpoint_energy_threshold <= 1:
+            raise ValueError("endpoint_energy_threshold must be in (0, 1]")
+        if endpoint_noise_multiplier is not None and endpoint_noise_multiplier < 1:
+            raise ValueError("endpoint_noise_multiplier must be >= 1")
         self._last_timing = VoicePipelineTiming()
+        self._last_endpoint_speech_detected = False
+        self._last_recording_path = None
         # 1) Capture. SoundDeviceRecorder provides endpointed capture;
         # keep the fixed-window fallback for small test doubles and external
         # AudioRecorder implementations that have not adopted it yet.
@@ -156,21 +176,41 @@ class VoicePipeline:
                     ),
                     silence_seconds=self._endpoint_silence_seconds,
                     min_speech_seconds=self._endpoint_min_speech_seconds,
-                    start_speech_seconds=self._endpoint_start_speech_seconds,
-                    energy_threshold=self._endpoint_energy_threshold,
+                    start_speech_seconds=(
+                        endpoint_start_speech_seconds
+                        if endpoint_start_speech_seconds is not None
+                        else self._endpoint_start_speech_seconds
+                    ),
+                    energy_threshold=(
+                        endpoint_energy_threshold
+                        if endpoint_energy_threshold is not None
+                        else self._endpoint_energy_threshold
+                    ),
+                    noise_multiplier=endpoint_noise_multiplier,
                     chunk_ms=self._endpoint_chunk_ms,
                     preroll_ms=self._endpoint_preroll_ms,
                 )
+                self._last_endpoint_speech_detected = bool(
+                    getattr(self._recorder, "last_endpoint_speech_detected", True)
+                )
             else:
                 raw_buffer = await self._recorder.record(duration_seconds)
+                self._last_endpoint_speech_detected = True
         finally:
             self._last_timing = VoicePipelineTiming(
                 capture_seconds=time.perf_counter() - capture_started
             )
 
+        if require_endpoint_speech and not self._last_endpoint_speech_detected:
+            if archive_silence:
+                self._archive_captured_buffers(raw_buffer)
+            raise NoSpeechDetected("端点未确认近讲语音")
+
         recognition_started = time.perf_counter()
         try:
-            return await self._recognize_captured_buffer(raw_buffer)
+            return await self._recognize_captured_buffer(
+                raw_buffer, archive_silence=archive_silence
+            )
         finally:
             self._last_timing = VoicePipelineTiming(
                 capture_seconds=self._last_timing.capture_seconds,
@@ -180,6 +220,8 @@ class VoicePipeline:
     async def _recognize_captured_buffer(
         self,
         raw_buffer: AudioBuffer,
+        *,
+        archive_silence: bool = True,
     ) -> TranscriptionResult:
         if raw_buffer.sample_rate != self._capture_sample_rate:
             raise VoiceRecordingError(
@@ -189,10 +231,8 @@ class VoicePipeline:
         # for calibration. The processed buffer is what endpointing, VAD and
         # ASR consume. Keeping both locally makes recognition regressions
         # diagnosable without pretending the raw microphone signal was used.
-        original_buffer = getattr(self._recorder, "last_raw_buffer", None) or raw_buffer
-        self._archive_capture(original_buffer, kind="input", primary=True)
-        if self._save_processed_recordings and original_buffer is not raw_buffer:
-            self._archive_capture(raw_buffer, kind="processed", primary=False)
+        if self._last_endpoint_speech_detected or archive_silence:
+            self._archive_captured_buffers(raw_buffer)
 
         # 2) Resample to 16 kHz for VAD + ASR.
         asr_buffer = resample_audio(raw_buffer, self._asr_sample_rate)
@@ -239,7 +279,6 @@ class VoicePipeline:
         endpointing, VAD, or ASR rejects the utterance. This diagnostic output
         must never make a voice turn fail.
         """
-        self._last_recording_path = None
         if self._recordings_directory is None:
             return
 
@@ -261,6 +300,13 @@ class VoicePipeline:
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("unable to archive microphone input: %s", exc)
+
+    def _archive_captured_buffers(self, raw_buffer: AudioBuffer) -> None:
+        """Archive raw and processed buffers while preserving the input path."""
+        original_buffer = getattr(self._recorder, "last_raw_buffer", None) or raw_buffer
+        self._archive_capture(original_buffer, kind="input", primary=True)
+        if self._save_processed_recordings and original_buffer is not raw_buffer:
+            self._archive_capture(raw_buffer, kind="processed", primary=False)
 
     def _write_wav(self, buffer: AudioBuffer, path: Path) -> None:
         sf = _import_soundfile()

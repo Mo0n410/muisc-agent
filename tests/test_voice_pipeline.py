@@ -25,7 +25,8 @@ class _FakeRecorder:
 class _EndpointedFakeRecorder(_FakeRecorder):
     def __init__(self, buffer: AudioBuffer) -> None:
         super().__init__(buffer)
-        self.endpoint_calls: list[dict[str, float | int]] = []
+        self.endpoint_calls: list[dict[str, float | int | None]] = []
+        self.last_endpoint_speech_detected = True
 
     async def record_until_silence(self, **kwargs) -> AudioBuffer:
         self.endpoint_calls.append(kwargs)
@@ -173,6 +174,76 @@ async def test_pipeline_archives_raw_capture_before_vad_rejects_it(tmp_path: Pat
 
 
 @pytest.mark.asyncio
+async def test_pipeline_skips_unconfirmed_silence_archive_for_continuous_mode(
+    tmp_path: Path,
+) -> None:
+    """A continuous-mode start timeout must not fill the recording directory."""
+    pipeline, recorder, vad, asr = _build_pipeline(
+        vad_segments=[], recordings_directory=tmp_path / "recordings"
+    )
+    endpointed = _EndpointedFakeRecorder(recorder._buffer)
+    endpointed.last_endpoint_speech_detected = False
+    pipeline._recorder = endpointed  # type: ignore[assignment]
+
+    with pytest.raises(NoSpeechDetected, match="端点未确认近讲语音"):
+        await pipeline.capture_and_transcribe(
+            1.0,
+            archive_silence=False,
+            require_endpoint_speech=True,
+        )
+
+    assert pipeline.last_endpoint_speech_detected is False
+    assert pipeline.last_recording_path is None
+    assert not (tmp_path / "recordings").exists()
+    assert vad.paths == []
+    assert asr.paths == []
+
+
+@pytest.mark.asyncio
+async def test_pipeline_archives_rejected_continuous_capture_only_when_debug_enabled(
+    tmp_path: Path,
+) -> None:
+    """Rejected continuous candidates can be retained solely for calibration."""
+    import soundfile as sf  # type: ignore[import-not-found]
+
+    raw_buffer = AudioBuffer(
+        samples=np.full(16_000, 0.03, dtype=np.float32),
+        sample_rate=16_000,
+        channels=1,
+    )
+    processed_buffer = AudioBuffer(
+        samples=np.full(16_000, 0.02, dtype=np.float32),
+        sample_rate=16_000,
+        channels=1,
+    )
+    pipeline, recorder, vad, asr = _build_pipeline(
+        vad_segments=[],
+        buffer=processed_buffer,
+        recordings_directory=tmp_path / "recordings",
+    )
+    endpointed = _EndpointedFakeRecorder(processed_buffer)
+    endpointed.last_endpoint_speech_detected = False
+    endpointed.last_raw_buffer = raw_buffer
+    pipeline._recorder = endpointed  # type: ignore[assignment]
+
+    with pytest.raises(NoSpeechDetected, match="端点未确认近讲语音"):
+        await pipeline.capture_and_transcribe(
+            1.0,
+            archive_silence=True,
+            require_endpoint_speech=True,
+        )
+
+    recording = pipeline.last_recording_path
+    assert recording is not None
+    assert recording.name.startswith("input-")
+    assert sf.info(str(recording)).frames == 16_000
+    archived = sorted((tmp_path / "recordings").glob("*.wav"))
+    assert [path.name.split("-", 1)[0] for path in archived] == ["input", "processed"]
+    assert vad.paths == []
+    assert asr.paths == []
+
+
+@pytest.mark.asyncio
 async def test_pipeline_does_not_archive_when_disabled(tmp_path: Path) -> None:
     pipeline, _, _, _ = _build_pipeline(
         vad_segments=[SpeechSegment(start_ms=200, end_ms=800)],
@@ -217,6 +288,7 @@ async def test_pipeline_uses_endpointed_capture_when_recorder_supports_it() -> N
             "min_speech_seconds": 0.25,
             "start_speech_seconds": 0.15,
             "energy_threshold": 0.012,
+            "noise_multiplier": None,
             "chunk_ms": 50,
             "preroll_ms": 400,
         }
