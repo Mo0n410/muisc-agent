@@ -70,6 +70,10 @@ class FunASRVAD:
             raise VoiceVADFailure(f"加载 VAD 模型失败: {exc}") from exc
         return self._model
 
+    def warm_up(self) -> None:
+        """Load the model before the first microphone turn."""
+        self._load()
+
     def detect(self, wav_path: Path) -> list[SpeechSegment]:
         if wav_path is None:
             raise ValueError("wav_path is required")

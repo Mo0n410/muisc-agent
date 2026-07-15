@@ -94,6 +94,24 @@ def test_volume_set_to(router: IntentRouter) -> None:
     assert intent.volume == 80
 
 
+def test_volume_accepts_voice_synonym_and_percent(router: IntentRouter) -> None:
+    intent = router.route("声音调整为10%")
+    assert intent.type == IntentType.SET_VOLUME
+    assert intent.volume == 10
+
+
+def test_volume_relative_down_is_local_intent(router: IntentRouter) -> None:
+    intent = router.route("声音小一点")
+    assert intent.type == IntentType.SET_VOLUME
+    assert intent.volume_delta == -15
+
+
+def test_volume_relative_up_is_local_intent(router: IntentRouter) -> None:
+    intent = router.route("把音量调大一点")
+    assert intent.type == IntentType.SET_VOLUME
+    assert intent.volume_delta == 15
+
+
 def test_volume_out_of_range_is_friendly(router: IntentRouter) -> None:
     intent = router.route("音量101")
     assert intent.type == IntentType.SET_VOLUME

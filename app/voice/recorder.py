@@ -25,8 +25,15 @@ from app.voice.errors import (
     VoiceRecordingError,
 )
 from app.voice.models import AudioBuffer
+from app.voice.preprocessor import AdaptiveAudioPreprocessor, AudioPreprocessor
 
 logger = logging.getLogger(__name__)
+
+
+# A single 50 ms click must not restart the end-of-turn silence timer. This
+# does not delay real speech: a user needs only three contiguous 50 ms blocks
+# before the recorder considers it a resumed utterance.
+ENDPOINT_CONTINUATION_SECONDS = 0.15
 
 
 class AudioRecorder(Protocol):
@@ -42,6 +49,7 @@ class AudioRecorder(Protocol):
         silence_seconds: float,
         min_speech_seconds: float,
         energy_threshold: float,
+        start_speech_seconds: float,
         chunk_ms: int,
         preroll_ms: int,
     ) -> AudioBuffer: ...
@@ -67,6 +75,12 @@ class SoundDeviceRecorder:
         sample_rate: int = 24000,
         channels: int = 1,
         dtype: str = "float32",
+        preprocessor: AudioPreprocessor | None = None,
+        noise_suppression: bool = False,
+        automatic_gain_control: bool = False,
+        highpass_hz: float = 0.0,
+        agc_target_rms: float = 0.08,
+        noise_multiplier: float = 3.0,
     ) -> None:
         if sample_rate <= 0:
             raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
@@ -76,6 +90,20 @@ class SoundDeviceRecorder:
         self._sample_rate = int(sample_rate)
         self._channels = int(channels)
         self._dtype = dtype
+        self._preprocessor = preprocessor or AdaptiveAudioPreprocessor(
+            sample_rate=self._sample_rate,
+            noise_suppression=noise_suppression,
+            automatic_gain_control=automatic_gain_control,
+            highpass_hz=highpass_hz,
+            agc_target_rms=agc_target_rms,
+            noise_multiplier=noise_multiplier,
+        )
+        self._last_raw_buffer: AudioBuffer | None = None
+
+    @property
+    def last_raw_buffer(self) -> AudioBuffer | None:
+        """The raw counterpart of the latest endpointed processed capture."""
+        return self._last_raw_buffer
 
     async def record(self, duration_seconds: float) -> AudioBuffer:
         if duration_seconds <= 0:
@@ -202,6 +230,7 @@ class SoundDeviceRecorder:
         silence_seconds: float,
         min_speech_seconds: float,
         energy_threshold: float,
+        start_speech_seconds: float = 0.0,
         chunk_ms: int,
         preroll_ms: int,
     ) -> AudioBuffer:
@@ -220,6 +249,8 @@ class SoundDeviceRecorder:
             raise ValueError("silence_seconds must be > 0")
         if min_speech_seconds < 0:
             raise ValueError("min_speech_seconds must be >= 0")
+        if start_speech_seconds < 0:
+            raise ValueError("start_speech_seconds must be >= 0")
         if not 0 < energy_threshold <= 1:
             raise ValueError("energy_threshold must be in (0, 1]")
         if chunk_ms <= 0:
@@ -241,22 +272,34 @@ class SoundDeviceRecorder:
         chunk_frames = max(1, round(self._sample_rate * chunk_ms / 1000))
 
         def _blocking_capture() -> np.ndarray:
-            chunks: list[np.ndarray] = []
+            processed_chunks: list[np.ndarray] = []
+            raw_chunks: list[np.ndarray] = []
             # Keep the actual input observed before endpointing too. Normally
             # only ``chunks`` is returned (speech + pre-roll), but when no
             # speech crosses the RMS threshold this lets the pipeline archive
             # the quiet input for later inspection before VAD rejects it.
-            observed_chunks: list[np.ndarray] = []
-            preroll: list[np.ndarray] = []
+            observed_processed_chunks: list[np.ndarray] = []
+            observed_raw_chunks: list[np.ndarray] = []
+            preroll_processed: list[np.ndarray] = []
+            preroll_raw: list[np.ndarray] = []
+            candidate_processed: list[np.ndarray] = []
+            candidate_raw: list[np.ndarray] = []
             started = False
             elapsed_frames = 0
             speech_frames = 0
             trailing_silence_frames = 0
+            continuation_speech_frames = 0
             max_frames = round(max_duration_seconds * self._sample_rate)
             start_timeout_frames = round(start_timeout_seconds * self._sample_rate)
             silence_frames = round(silence_seconds * self._sample_rate)
             min_speech_frames = round(min_speech_seconds * self._sample_rate)
+            start_speech_frames = round(start_speech_seconds * self._sample_rate)
+            continuation_speech_required_frames = round(
+                ENDPOINT_CONTINUATION_SECONDS * self._sample_rate
+            )
+            candidate_frames = 0
             preroll_frames = round(preroll_ms * self._sample_rate)
+            self._preprocessor.reset()
 
             try:
                 with sd.InputStream(
@@ -274,32 +317,65 @@ class SoundDeviceRecorder:
                         block = np.asarray(block)
                         if block.size == 0:
                             continue
-                        observed_chunks.append(block.copy())
+                        raw_block = block.copy()
+                        # Before an utterance is confirmed, AGC must stay off:
+                        # boosting an uncertain block could turn distant speech
+                        # or room noise into a false start. Once the continuous
+                        # speech gate opens, AGC can stabilise the user's voice.
+                        processed_block = self._preprocessor.process(
+                            raw_block, apply_agc=started
+                        )
+                        observed_raw_chunks.append(raw_block)
+                        observed_processed_chunks.append(processed_block)
                         elapsed_frames += block.shape[0]
-                        mono = block if block.ndim == 1 else block.mean(axis=1)
-                        rms = float(np.sqrt(np.mean(np.square(mono, dtype=np.float64))))
-                        is_speech = rms >= energy_threshold
+                        # Use the metric captured before AGC. The audio sent
+                        # to VAD/ASR may be gain-adjusted, but endpointing must
+                        # keep low-level tail noise from being amplified into
+                        # apparent continuing speech.
+                        rms = self._preprocessor.endpoint_rms()
+                        threshold = self._preprocessor.speech_threshold(energy_threshold)
+                        is_speech = rms >= threshold
 
                         if not started:
                             if is_speech:
-                                started = True
-                                chunks.extend(preroll)
-                                chunks.append(block.copy())
-                                speech_frames += block.shape[0]
+                                candidate_processed.append(processed_block)
+                                candidate_raw.append(raw_block)
+                                candidate_frames += block.shape[0]
+                                if candidate_frames >= start_speech_frames:
+                                    started = True
+                                    processed_chunks.extend(preroll_processed)
+                                    raw_chunks.extend(preroll_raw)
+                                    processed_chunks.extend(candidate_processed)
+                                    raw_chunks.extend(candidate_raw)
+                                    speech_frames += candidate_frames
                             elif elapsed_frames >= start_timeout_frames:
                                 break
                             else:
-                                preroll.append(block.copy())
-                                retained_frames = sum(item.shape[0] for item in preroll)
-                                while preroll and retained_frames > preroll_frames:
-                                    retained_frames -= preroll.pop(0).shape[0]
+                                self._preprocessor.observe_background(rms)
+                                candidate_processed.clear()
+                                candidate_raw.clear()
+                                candidate_frames = 0
+                                preroll_processed.append(processed_block)
+                                preroll_raw.append(raw_block)
+                                retained_frames = sum(item.shape[0] for item in preroll_processed)
+                                while preroll_processed and retained_frames > preroll_frames:
+                                    retained_frames -= preroll_processed.pop(0).shape[0]
+                                    preroll_raw.pop(0)
                             continue
 
-                        chunks.append(block.copy())
+                        processed_chunks.append(processed_block)
+                        raw_chunks.append(raw_block)
                         if is_speech:
                             speech_frames += block.shape[0]
-                            trailing_silence_frames = 0
+                            continuation_speech_frames += block.shape[0]
+                            if (
+                                continuation_speech_frames
+                                >= continuation_speech_required_frames
+                            ):
+                                trailing_silence_frames = 0
                         else:
+                            self._preprocessor.observe_background(rms)
+                            continuation_speech_frames = 0
                             trailing_silence_frames += block.shape[0]
                             if (
                                 speech_frames >= min_speech_frames
@@ -309,10 +385,14 @@ class SoundDeviceRecorder:
             except Exception as exc:  # noqa: BLE001
                 raise VoiceDeviceError(f"录音失败: {exc}") from exc
 
-            if chunks:
-                return np.concatenate(chunks, axis=0)
-            if observed_chunks:
-                return np.concatenate(observed_chunks, axis=0)
+            if processed_chunks:
+                raw = np.concatenate(raw_chunks, axis=0)
+                self._last_raw_buffer = self._audio_buffer_from_raw(raw)
+                return np.concatenate(processed_chunks, axis=0)
+            if observed_processed_chunks:
+                raw = np.concatenate(observed_raw_chunks, axis=0)
+                self._last_raw_buffer = self._audio_buffer_from_raw(raw)
+                return np.concatenate(observed_processed_chunks, axis=0)
             raise NoSpeechDetected("录音为空：未捕获到任何帧")
 
         try:

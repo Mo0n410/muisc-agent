@@ -94,7 +94,7 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
 → SenseVoiceSmall
 → 阶段一 Orchestrator
 → 音乐动作或聊天回复
-→ VITS / Sherpa-Onnx TTS
+→ MiniMax 流式 TTS
 → 音乐 ducking
 ```
 
@@ -109,15 +109,27 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
 - 识别文字接入 Orchestrator；
 - 通过语音真实触发音乐播放。
 
+语音采集当前策略：
+
+- 空回车后播放短提示音，最多等待 3 秒的有效开口；
+- 起始须约 150ms 连续语音，400ms 预录避免截首字；单个杂音、短促人声不应启动整轮采集；
+- 约 1.2 秒尾部静音后提交，目标是说完后 1.5–2 秒得到文本；
+- 在实时端点、FSMN-VAD 和 ASR 前执行本地高通、保守噪声门和 AGC；AGC 仅在连续语音起始确认后启用，
+  不能放大尚未确认的背景声；
+- 录音目录可同时保留 `input-*.wav` 原始片段和 `processed-*.wav` 处理后片段，用于本地校准，均不上传；
+- 不引入声纹验证：蓝牙耳机近讲、3 秒窗口与严格端点可压低误触发，但无法可靠排除贴近麦克风的其他人声；
+- 已验证上游 `webrtc-audio-processing` Python 包不能在 Apple Silicon/macOS + Python 3.14 构建（旧 Linux
+  编译参数），当前不可称为已启用；不得将它加入依赖或静默回退。未来切换原生 WebRTC 绑定时应保留
+  `app.voice.preprocessor` 接口并补充真实设备听感测试。
+
 当前重点：
 
-- Sherpa-Onnx TTS 已替换原 Qwen3TTSSynthesizer；
-- 需要排查 TTS 听不清、变形、不可读问题；
-- 优先检查：
-  - 播放采样率 sample rate 是否使用模型真实输出；
-  - 音频 dtype 是否正确，尤其 float32 / int16 是否混用；
-  - 模型、tokens、lexicon、speaker_id、speed 是否匹配；
-- 后续完成音乐 ducking 和最终语音闭环验收。
+- 生产 TTS 使用 MiniMax China `https://api.minimaxi.com/v1/t2a_v2`；
+- 使用 `stream=true` 的单声道 `int16` PCM，声卡输出采样率必须等于 `MINIMAX_TTS_SAMPLE_RATE`；
+- 本地 `.env` 必须提供 `MINIMAX_API_KEY`、`MINIMAX_TTS_MODEL` 和 MiniMax 控制台选定的
+  `MINIMAX_TTS_VOICE_ID`；全程只使用一个能自然处理中英混读的音色；
+- 不保留本地模型回退：服务失败时保留文字回复、跳过播报、恢复音乐状态并继续下一轮；
+- 后续完成真实首包延迟、音箱/蓝牙听感和 ducking 的人工验收。
 
 ### 阶段三：完善多轮记忆
 
@@ -236,16 +248,18 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
 
 ## 当前最新进展
 
-### TTS 替换状态
+### MiniMax 流式 TTS（当前）
 
-`app/voice_cli.py` 中已将 `Qwen3TTSSynthesizer` 替换为 `SherpaOnnxTTSSynthesizer`。
+`app/voice_cli.py` 只实例化 `MiniMaxStreamingTTSSynthesizer`，调用
+`https://api.minimaxi.com/v1/t2a_v2`，把 SSE/JSON 事件中的 十六进制编码的单声道 PCM 直接流式写入声卡。
 
-已完成的相关调整：
-
-- 移除了对 `voice_asr_device` 的依赖；
-- 引入了 `voice_tts_speaker_id`；
-- 引入了 `voice_tts_speed`；
-- 让 TTS 初始化参数更贴合 Sherpa-Onnx。
+- 本地 `.env` 保存 `MINIMAX_API_KEY`，并设置模型、单一 `MINIMAX_TTS_VOICE_ID`、采样率和超时；
+  默认音色为 `male-qn-qingse`，仅在 MiniMax 控制台完成听感比较后才替换；
+- 生产路径不再加载 Sherpa、Melo 或其他本地 TTS，也不作本地回退；
+- 首个有效 PCM 分片到达后才开始 ducking，避免 API 连接等待期间降低音乐音量；
+- MiniMax 失败时 CLI 保留已打印的文字回复，跳过音频并继续后续对话；播放确认产生的临时暂停仍在
+  `finally` 中恢复；
+- 播报文本只压缩冗长列表、歌手和视觉标点，不改写英文大小写或外语歌名，由同一 MiniMax 音色处理混读。
 
 ### 语音响应与自动端点采集（2026-07-14）
 
@@ -263,13 +277,12 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
   `data/voice-recordings/`）下的独立 WAV，便于人工回听和识别排查；归档在 VAD/ASR 前执行，
   所以识别失败的录音也会保留。可设 `VOICE_SAVE_RECORDINGS=false` 关闭，归档写入失败只记日志，
   不会中断语音回合；
-- 音乐 ducking 改为 TTS 合成完成、即将播放前才开始，避免播放器控制阻塞 TTS 合成，且不会在尚无语音输出时提前压低音乐；
+- 音乐 ducking 改为 MiniMax 收到首个有效 PCM 分片、即将播放前才开始，避免播放器控制或网络连接阻塞首包，且不会在尚无语音输出时提前压低音乐；
   但本轮若已成功启动/切换/恢复歌曲，`MusicService` 会先作内部临时暂停，等完整 TTS 播报（含蓝牙恢复延迟）结束才恢复，
   从而保证“正在播放”提示不与歌曲重叠。该临时暂停不产生用户可见的“已暂停”回复、不写历史，也不会作用于普通聊天播报；
 - Gemini 普通回复目标控制在 50 个汉字以内，减少 TTS 合成与播报时长；终端仍显示完整回复，但 TTS 使用
   `prepare_speech_text()` 的播报专用精简文本，默认最多 `VOICE_TTS_MAX_CHARS=60`：多首列表只读选择提示，
-  推荐/播放提示优先读歌名，冗长歌手与版本信息不逐项朗读。英文会转为小写并与中文分词，减少当前 Melo 前端按字符处理；
-  日文、韩文等当前模型不支持的文字不会强行逐字播报；
+  推荐/播放提示优先读歌名，冗长歌手与版本信息不逐项朗读。英文与外语歌名保留原样，交由同一 MiniMax 音色处理；
 - `--once` 输出采集/识别总耗时；assistant 每轮播报完成后输出采集/识别、业务处理、
   TTS 合成、TTS 播放和端到端总耗时，便于区分录音、LLM/音乐源和 TTS 的瓶颈；
 - `--assistant` 支持混合输入：空回车开始一轮语音采集；在 `你>` 后直接键入任意非命令文字则直接
@@ -293,9 +306,9 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
 
 注意：上述状态是最近一次已知状态，开始新任务前仍应根据修改范围决定是否重新运行相关测试。
 
-### 当前核心问题
+### 历史：本地 Sherpa-Onnx 问题（2026-07-13 前）
 
-Sherpa-Onnx TTS 可以运行，但人工听感存在：
+以下内容记录已移除的本地 Sherpa-Onnx 方案问题，不适用于当前 MiniMax 生产路径：
 
 - 听不清读的是什么；
 - 声音变形；
@@ -342,7 +355,7 @@ Sherpa-Onnx TTS 可以运行，但人工听感存在：
 - Gemini；
 - SenseVoiceSmall；
 - FSMN-VAD；
-- Sherpa-Onnx TTS；
+- MiniMax 流式 TTS；
 - 本地麦克风采集；
 - 本地音频播放；
 - pytest；
@@ -388,12 +401,11 @@ Sherpa-Onnx TTS 可以运行，但人工听感存在：
 处理 TTS / ASR / 播放相关代码时必须特别注意：
 
 - sample rate 不能随意硬编码；
-- 播放时必须使用音频真实 sample rate；
-- float32 / int16 不能混用；
-- 保存 wav 时必须写入正确 sample rate；
-- TTS 诊断应能打印 sample rate、dtype、shape、min/max、duration；
+- MiniMax PCM 播放必须使用 `MINIMAX_TTS_SAMPLE_RATE`、单声道、`int16` little-endian；
+- 保存 WAV 时必须写入正确 sample rate；
+- TTS 诊断应能打印首包、播放和端到端时长，且不得记录 API key 或鉴权头；
 - 播报时 ducking 应降低音乐音量，结束后恢复；
-- 阶段四之前不强求 KWS、AEC、NS/AGC、打断、流式 TTS。
+- 阶段四之前不强求 KWS、AEC、NS/AGC、打断。
 
 ## 常用命令
 
@@ -424,11 +436,8 @@ python -m app.voice_cli --once
 python -m app.voice_cli --assistant
 ```
 
-如果已经实现 TTS 诊断入口，优先使用类似命令：
-
-```bash
-python -m app.voice_cli --tts-diagnose "你好，我是音乐助手。现在正在测试语音合成。"
-```
+MiniMax 真实听感与流式首包测试使用固定会话的 `--assistant`，输入一条简短中文、中英混读和播放确认语句。
+测试前确认 `.env` 已配置 API key 与控制台选定的 voice ID；不要在终端、日志或测试输出中打印密钥。
 
 如参数名称不同，请以实际 `--help` 输出为准：
 
@@ -492,13 +501,13 @@ grep -R "smoke" -n README* Makefile pyproject.toml tests app || true
 
 ## 当前优先级
 
-当前最高优先级是完成阶段二的 TTS 和 ducking 闭环。
+当前最高优先级是完成 MiniMax 流式 TTS 的真实接口、首包延迟和实际音箱/蓝牙听感验收。
 
 近期任务顺序建议：
 
-1. 修复 Sherpa-Onnx TTS 听不清 / 变形问题；
-2. 增加或完善 TTS 诊断入口；
-3. 确认 wav 保存和实时播放均清晰；
+1. 验证真实 `/v1/t2a_v2` 流的协议、首包时延和 PCM 播放；
+2. 确认播放确认先完整播报后恢复音乐，普通聊天 ducking 可恢复；
+3. 在真实音箱/蓝牙设备比较 `male-qn-qingse` 听感，必要时仅替换 `.env` 中的 voice ID；
 4. 接入 assistant 回复播报；
 5. 完成音乐 ducking 验收；
 6. 做阶段二最终语音闭环测试；

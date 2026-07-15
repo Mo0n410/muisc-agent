@@ -250,8 +250,10 @@ async def test_durable_preference_is_saved_before_same_turn_recommendation(
         "u1", "s1", "我平时喜欢听华语流行音乐，有什么合适的推荐吗？"
     )
 
-    assert response.intent.type == IntentType.CHAT
-    assert response.tracks and response.tracks[0].name == "晴天"
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.reply == "正在播放：晴天"
     assert any(
         item["value"] == "华语流行音乐" and item["sentiment"] == "like"
         for item in llm.calls[-1]["preferences"]
@@ -366,6 +368,32 @@ async def test_volume_out_of_range_friendly(orch_pair) -> None:
     orch, _, _ = orch_pair
     response = await orch.handle("u1", "s1", "音量101")
     assert "0～100" in response.reply
+
+
+@pytest.mark.asyncio
+async def test_relative_volume_changes_the_real_player_without_llm(orch_pair) -> None:
+    orch, player, llm = orch_pair
+
+    response = await orch.handle("u1", "s1", "声音小一点")
+
+    assert response.intent.type == IntentType.SET_VOLUME
+    assert response.playback is not None
+    assert response.playback.volume == 45
+    assert player.actions == [("set_volume", {"volume": 45})]
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_voice_worded_absolute_volume_changes_the_real_player(orch_pair) -> None:
+    orch, player, llm = orch_pair
+
+    response = await orch.handle("u1", "s1", "声音调整为10%")
+
+    assert response.intent.type == IntentType.SET_VOLUME
+    assert response.playback is not None
+    assert response.playback.volume == 10
+    assert player.actions == [("set_volume", {"volume": 10})]
+    assert llm.calls == []
 
 
 @pytest.mark.asyncio
@@ -912,7 +940,7 @@ async def test_chat_guard_does_not_apply_when_llm_error(temp_db_path: Path) -> N
     assert response.reply == "聊天服务暂时不可用，但你仍可以让我搜索或播放音乐。"
 
 @pytest.mark.asyncio
-async def test_recommendation_confirmation_plays_pending_song_and_records_history(
+async def test_single_recommendation_plays_immediately_and_records_history(
     temp_db_path: Path,
 ) -> None:
     db = Database(temp_db_path)
@@ -926,13 +954,10 @@ async def test_recommendation_confirmation_plays_pending_song_and_records_histor
     llm = RecommendingLLM()
     orch, player, _ = _build_orchestrator(db, llm=llm)
     response = await orch.handle("u1", "s1", "给我推荐一首摇滚乐")
-    assert response.intent.type == IntentType.CHAT
-    assert response.playback.current_track is None
-    assert all(action[0] != "play" for action in player.actions)
-
-    confirmed = await orch.handle("u1", "s1", "好")
-    assert confirmed.intent.type == IntentType.PLAY
-    assert "晴天" in confirmed.reply
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.reply == "正在播放：晴天"
     assert any(action[0] == "play" for action in player.actions)
     rows = db.fetchall(
         "SELECT user_id, session_id, track_name FROM playback_history"
@@ -941,11 +966,42 @@ async def test_recommendation_confirmation_plays_pending_song_and_records_histor
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("confirmation", ["需要", "播放"])
-async def test_pending_single_recommendation_accepts_common_asr_confirmations(
-    temp_db_path: Path, confirmation: str
+@pytest.mark.parametrize("phrase", ["随便放首歌", "随便来一首", "随机放首歌"])
+async def test_random_play_request_starts_a_verified_curated_track_locally(
+    temp_db_path: Path, phrase: str
 ) -> None:
-    """ASR short replies confirm only the active recommendation slot."""
+    """Random-play wording must bypass Gemini and complete local playback."""
+    from unittest.mock import AsyncMock
+
+    from app.schemas import TrackDTO
+
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, player, llm = _build_orchestrator(db)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[TrackDTO(id="random-1", name="随机候选", artists=["歌手甲"])]
+    )
+    provider.get_playable_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://example/audio.mp3"
+    )
+
+    response = await orch.handle("u1", "s1", phrase)
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.status == "playing"
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "随机候选"
+    assert response.reply == "正在播放：随机候选"
+    assert any(action[0] == "play" for action in player.actions)
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_single_recommendation_does_not_leave_a_confirmation_slot(
+    temp_db_path: Path,
+) -> None:
+    """A later bare “播放” must not replay a direct recommendation."""
     db = Database(temp_db_path)
     db.initialize()
 
@@ -954,15 +1010,14 @@ async def test_pending_single_recommendation_accepts_common_asr_confirmations(
             return "我推荐《晴天》。"
 
     orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
-    await orch.handle("u1", "s1", "给我推荐一首歌")
+    recommended = await orch.handle("u1", "s1", "给我推荐一首歌")
 
-    confirmed = await orch.handle("u1", "s1", confirmation)
+    response = await orch.handle("u1", "s1", "播放")
 
-    assert confirmed.intent.type == IntentType.PLAY
-    assert confirmed.playback.current_track is not None
-    assert confirmed.playback.current_track.name == "晴天"
-    assert confirmed.reply == "正在播放：晴天 - 周杰伦"
-    assert [action[0] for action in player.actions].count("play") == 1
+    assert recommended.reply == "正在播放：晴天"
+    assert response.intent.type == IntentType.PLAY
+    assert response.reply == "正在播放：晴天 - 周杰伦"
+    assert [action[0] for action in player.actions].count("play") == 2
 
 
 @pytest.mark.asyncio
@@ -1024,11 +1079,13 @@ async def test_recommendation_deduplicates_a_title_repeated_in_its_description(
     orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
     response = await orch.handle("u1", "s1", "给我推荐一首歌")
 
-    assert [track.name for track in response.tracks] == ["晴天"]
-    assert response.tracks[0].artists == ["周杰伦"]
-    assert response.reply == "我推荐《晴天》- 周杰伦，需要直接播放吗？"
+    assert response.tracks == []
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.playback.current_track.artists == ["周杰伦"]
+    assert response.reply == "正在播放：晴天"
     assert "播放第一首" not in response.reply
-    assert all(action[0] != "play" for action in player.actions)
+    assert [action[0] for action in player.actions].count("play") == 1
 
 
 @pytest.mark.asyncio
@@ -1046,10 +1103,12 @@ async def test_single_song_recommendation_keeps_only_one_llm_candidate(
     orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
     response = await orch.handle("u1", "s1", "给我推荐一首歌")
 
-    assert [track.name for track in response.tracks] == ["晴天"]
-    assert response.reply == "我推荐《晴天》- 周杰伦，需要直接播放吗？"
+    assert response.tracks == []
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.reply == "正在播放：晴天"
     assert "播放第一首" not in response.reply
-    assert all(action[0] != "play" for action in player.actions)
+    assert [action[0] for action in player.actions].count("play") == 1
 
 
 @pytest.mark.asyncio
@@ -1068,13 +1127,13 @@ async def test_repeated_single_recommendation_uses_a_different_local_track(
     orch, player, _ = _build_orchestrator(db, llm=RepeatingLLM())
 
     first = await orch.handle("u1", "s1", "给我推荐首歌")
-    await orch.handle("u1", "s1", "需要")
     second = await orch.handle("u1", "s1", "给我推荐首歌")
 
-    assert [track.name for track in first.tracks] == ["晴天"]
-    assert [track.name for track in second.tracks] == ["稻香"]
-    assert second.reply == "我推荐《稻香》- 周杰伦，需要直接播放吗？"
-    assert [action[0] for action in player.actions].count("play") == 1
+    assert first.reply == "正在播放：晴天"
+    assert second.reply == "正在播放：稻香"
+    assert second.playback.current_track is not None
+    assert second.playback.current_track.name == "稻香"
+    assert [action[0] for action in player.actions].count("play") == 2
 
 
 @pytest.mark.asyncio
@@ -1181,7 +1240,7 @@ async def test_multi_song_recommendation_asks_for_selection_on_generic_confirmat
 
 
 @pytest.mark.asyncio
-async def test_recommendation_slot_is_cleared_after_an_unrelated_turn(
+async def test_direct_recommendation_is_not_replayed_after_an_unrelated_turn(
     temp_db_path: Path,
 ) -> None:
     db = Database(temp_db_path)
@@ -1198,7 +1257,7 @@ async def test_recommendation_slot_is_cleared_after_an_unrelated_turn(
     await orch.handle("u1", "s1", "今天天气怎么样")
     after_change = await orch.handle("u1", "s1", "好")
     assert after_change.intent.type == IntentType.CHAT
-    assert all(action[0] != "play" for action in player.actions)
+    assert [action[0] for action in player.actions].count("play") == 1
 
 @pytest.mark.asyncio
 async def test_recommendation_skips_unresolved_candidates_instead_of_offering_them(
@@ -1218,11 +1277,13 @@ async def test_recommendation_skips_unresolved_candidates_instead_of_offering_th
     orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
     response = await orch.handle("u1", "s1", "给我推荐一首歌")
 
-    assert [track.name for track in response.tracks] == ["晴天"]
-    assert response.reply == "我推荐《晴天》- 周杰伦，需要直接播放吗？"
+    assert response.tracks == []
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.reply == "正在播放：晴天"
     assert "不存在" not in response.reply
     assert "版权限制" not in response.reply
-    assert all(action[0] != "play" for action in player.actions)
+    assert [action[0] for action in player.actions].count("play") == 1
 
 
 @pytest.mark.asyncio
@@ -1240,11 +1301,13 @@ async def test_recommendation_falls_back_to_a_playable_song_by_named_artist(
     orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
     response = await orch.handle("u1", "s1", "给我推荐一首歌")
 
-    assert [track.name for track in response.tracks] == ["十年"]
-    assert response.reply == "我推荐《十年》- 陈奕迅，需要直接播放吗？"
+    assert response.tracks == []
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "十年"
+    assert response.reply == "正在播放：十年"
     assert "不存在" not in response.reply
     assert "版权限制" not in response.reply
-    assert all(action[0] != "play" for action in player.actions)
+    assert [action[0] for action in player.actions].count("play") == 1
 
 
 @pytest.mark.asyncio
@@ -1794,8 +1857,10 @@ async def test_tagged_recommendation_prefers_curated_tracks_over_llm(
 
     response = await orch.handle("u1", "s1", "推荐一首华语流行音乐")
 
-    assert response.reply == "我推荐《华语精选》- 歌手甲，需要直接播放吗？"
-    assert [track.name for track in response.tracks] == ["华语精选"]
+    assert response.reply == "正在播放：华语精选"
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "华语精选"
+    assert response.tracks == []
     provider.recommendation_candidates.assert_awaited_once_with("华语", limit=12)
     assert llm.calls == []
 
@@ -1822,7 +1887,9 @@ async def test_compound_durable_preference_saves_then_recommends_from_its_tag(
 
     response = await orch.handle("u1", "s1", "我平时喜欢听民谣，推荐一首歌")
 
-    assert response.reply == "我推荐《民谣候选》- 歌手乙，需要直接播放吗？"
+    assert response.reply == "正在播放：民谣候选"
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "民谣候选"
     provider.recommendation_candidates.assert_awaited_once_with("民谣", limit=12)
     assert llm.calls == []
     assert db.fetchone(

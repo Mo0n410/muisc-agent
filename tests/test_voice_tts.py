@@ -1,191 +1,152 @@
-"""Tests for app.voice.tts — SherpaOnnxTTSSynthesizer (sherpa-onnx
-MeloTTS 44.1 kHz).
-
-All tests use mocks; no real model is loaded or downloaded.
-"""
+"""Tests for MiniMax streaming TTS protocol handling."""
 
 from __future__ import annotations
 
-from pathlib import Path
-from unittest.mock import MagicMock
+import json
 
-import numpy as np
+import httpx
 import pytest
 
 from app.voice.errors import VoiceTTSFailure
-from app.voice.tts import SherpaOnnxTTSSynthesizer, _coerce_to_numpy
+from app.voice.tts import MiniMaxStreamingTTSSynthesizer
 
 
-class _FakeAudio:
-    def __init__(self, samples, sample_rate):
-        self.samples = samples
-        self.sample_rate = sample_rate
+def _synth(transport: httpx.BaseTransport | None = None, **overrides):
+    kwargs = {
+        "api_key": "secret",
+        "model": "speech-2.6-turbo",
+        "voice_id": "voice-id",
+        "sample_rate": 32000,
+        "client": httpx.Client(transport=transport) if transport else None,
+    }
+    kwargs.update(overrides)
+    return MiniMaxStreamingTTSSynthesizer(**kwargs)
 
 
-def _make_fake_tts(samples=None, sample_rate=44100) -> MagicMock:
-    if samples is None:
-        samples = np.ones(4410, dtype=np.float32) * 0.4
-    tts = MagicMock()
-    tts.sample_rate = sample_rate
-    tts.generate.return_value = _FakeAudio(samples, sample_rate)
-    return tts
+def test_stream_pcm_posts_expected_minimax_payload() -> None:
+    audio = b"\x00\x00\x01\x00".hex()
+    seen = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["auth"] = request.headers["Authorization"]
+        seen["payload"] = json.loads(request.content)
+        return httpx.Response(200, text=f'data: {{"data": {{"audio": "{audio}"}}}}\n\n')
+
+    assert list(_synth(httpx.MockTransport(handler)).stream_pcm("你好")) == [b"\x00\x00\x01\x00"]
+    assert seen["url"] == "https://api.minimaxi.com/v1/t2a_v2"
+    assert seen["auth"] == "Bearer secret"
+    assert seen["payload"] == {
+        "model": "speech-2.6-turbo",
+        "text": "你好",
+        "stream": True,
+        "voice_setting": {"voice_id": "voice-id"},
+        "audio_setting": {"sample_rate": 32000, "format": "pcm", "channel": 1},
+    }
 
 
-def _patch_sherpa(monkeypatch, fake_tts):
-    import sys
-    fake_module = MagicMock()
-    fake_module.OfflineTts = MagicMock(return_value=fake_tts)
-    # OfflineTtsModelConfig with a .vits sub-config
-    fake_mc = MagicMock()
-    fake_mc.vits = MagicMock()
-    fake_module.OfflineTtsModelConfig = MagicMock(return_value=fake_mc)
-    fake_module.OfflineTtsConfig = MagicMock()
-    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_module)
-    return fake_module, fake_mc
+def test_stream_pcm_accepts_multiple_sse_audio_events() -> None:
+    first = b"\x00\x00".hex()
+    second = b"\x01\x00".hex()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                'event: message\n'
+                f'data: {{"data": {{"audio": "{first}"}}}}\n\n'
+                f'data: {{"data": {{"audio": "{second}"}}}}\n\n'
+                'data: [DONE]\n\n'
+            ),
+        )
+
+    assert list(_synth(httpx.MockTransport(handler)).stream_pcm("hello")) == [
+        b"\x00\x00",
+        b"\x01\x00",
+    ]
 
 
-def _write_model_dir(tmp_path: Path) -> Path:
-    model_dir = tmp_path / "vits-melo-tts-zh_en"
-    model_dir.mkdir(parents=True, exist_ok=True)
-    (model_dir / "tokens.txt").write_text("a\n", encoding="utf-8")
-    (model_dir / "model.onnx").write_bytes(b"\x08\x00")  # minimal
-    (model_dir / "lexicon.txt").write_text("a a\n", encoding="utf-8")
-    return model_dir
+def test_stream_pcm_skips_terminal_aggregate_after_streamed_audio() -> None:
+    first = b"\x00\x00".hex()
+    second = b"\x01\x00".hex()
+    aggregate = b"\x00\x00\x01\x00".hex()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                f'data: {{"data": {{"status": 1, "audio": "{first}"}}}}\n\n'
+                f'data: {{"data": {{"status": "1", "audio": "{second}"}}}}\n\n'
+                f'data: {{"data": {{"status": 2, "audio": "{aggregate}"}}}}\n\n'
+                'data: [DONE]\n\n'
+            ),
+        )
+
+    assert list(_synth(httpx.MockTransport(handler)).stream_pcm("hello")) == [
+        b"\x00\x00",
+        b"\x01\x00",
+    ]
 
 
-# ---------------------------------------------------------------- _coerce
+def test_stream_pcm_keeps_terminal_audio_when_it_is_the_only_audio() -> None:
+    audio = b"\x00\x00".hex()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=f'data: {{"data": {{"status": 2, "audio": "{audio}"}}}}\n\n',
+        )
+
+    assert list(_synth(httpx.MockTransport(handler)).stream_pcm("hello")) == [b"\x00\x00"]
 
 
-def test_coerce_numpy_1d() -> None:
-    arr = _coerce_to_numpy(np.array([0.1, 0.2], dtype=np.float32))
-    assert arr.dtype == np.float32
-    assert arr.shape == (2,)
+def test_stream_pcm_skips_empty_audio_control_events() -> None:
+    audio = b"\x00\x00".hex()
+
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=(
+                'data: {"data": {"audio": ""}}\n\n'
+                f'data: {{"data": {{"audio": "{audio}"}}}}\n\n'
+                'data: [DONE]\n\n'
+            ),
+        )
+
+    assert list(_synth(httpx.MockTransport(handler)).stream_pcm("hello")) == [b"\x00\x00"]
 
 
-def test_coerce_numpy_2d_takes_first_channel() -> None:
-    arr = _coerce_to_numpy(
-        np.array([[0.1, 0.2], [0.3, 0.4]], dtype=np.float32)
-    )
-    assert arr.shape == (2,)
-    assert arr[0] == pytest.approx(0.1)
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [({"api_key": ""}, "MINIMAX_API_KEY"), ({"voice_id": ""}, "VOICE_ID")],
+)
+def test_stream_pcm_validates_credentials_before_request(kwargs, message) -> None:
+    with pytest.raises(VoiceTTSFailure, match=message):
+        next(_synth(**kwargs).stream_pcm("你好"))
 
 
-def test_coerce_list_of_arrays() -> None:
-    arr = _coerce_to_numpy([np.array([0.5, 0.6], dtype=np.float32)])
-    assert arr.shape == (2,)
+def test_stream_pcm_surfaces_service_error_without_audio() -> None:
+    def handler(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text='data: {"base_resp": {"status_code": 1004, "status_msg": "denied"}}\n\n',
+        )
+
+    with pytest.raises(VoiceTTSFailure, match="1004"):
+        list(_synth(httpx.MockTransport(handler)).stream_pcm("你好"))
 
 
-def test_coerce_returns_contiguous_float32() -> None:
-    arr = _coerce_to_numpy(np.zeros(8, dtype=np.float32))
-    assert arr.flags["C_CONTIGUOUS"]
-    assert arr.dtype == np.float32
-
-
-def test_coerce_normalizes_integer_pcm_samples() -> None:
-    arr = _coerce_to_numpy(np.array([-32768, 0, 32767], dtype=np.int16))
-    assert arr.dtype == np.float32
-    assert arr[0] == pytest.approx(-1.0)
-    assert arr[2] == pytest.approx(32767 / 32768)
-
-
-# ---------------------------------------------------------------- lazy load
-
-
-def test_model_is_lazy_loaded(tmp_path):
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(tmp_path))
-    assert synth._tts is None  # noqa: SLF001
-    assert synth._sample_rate == 0
-
-
-def test_melo_config_uses_lexicon_and_dict_dir(
-    monkeypatch, tmp_path
-):
-    fake_tts = _make_fake_tts()
-    _fake_module, fake_mc = _patch_sherpa(monkeypatch, fake_tts)
-    model_dir = _write_model_dir(tmp_path)
-    (model_dir / "dict").mkdir()
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(model_dir))
-
-    synth.synthesize("你好", tmp_path / "reply.wav")
-
-    assert fake_mc.vits.data_dir == ""
-    assert fake_mc.vits.lexicon == str(model_dir / "lexicon.txt")
-    assert fake_mc.vits.dict_dir == str(model_dir / "dict")
-
-
-def test_model_loaded_once(monkeypatch, tmp_path):
-    fake_tts = _make_fake_tts()
-    _patch_sherpa(monkeypatch, fake_tts)
-    model_dir = _write_model_dir(tmp_path)
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(model_dir))
-    out = tmp_path / "a.wav"
-    synth.synthesize("你好", out)
-    synth.synthesize("世界", out)
-    assert fake_tts.generate.call_count == 2
-    import sys
-    fake_module = sys.modules["sherpa_onnx"]
-    assert fake_module.OfflineTts.call_count == 1
-
-
-# ---------------------------------------------------------------- synthesize
-
-
-def test_synthesize_writes_wav_44k(monkeypatch, tmp_path):
-    fake_tts = _make_fake_tts(sample_rate=44100)
-    _patch_sherpa(monkeypatch, fake_tts)
-    model_dir = _write_model_dir(tmp_path)
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(model_dir))
-    out = tmp_path / "reply.wav"
-    elapsed = synth.synthesize("你好世界", out)
-    assert elapsed >= 0.0
-    assert synth.sample_rate == 44100
-    assert out.exists()
-    import wave
-    with wave.open(str(out), "rb") as f:
-        assert f.getframerate() == 44100
-        assert f.getsampwidth() == 2
-        assert f.getnchannels() == 1
-        assert f.getnframes() > 0
-
-
-def test_synthesize_empty_text_raises(tmp_path):
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(tmp_path))
+@pytest.mark.parametrize(
+    "body",
+    ["data: not-json\n\n", 'data: {"data": {"audio": "not-hex"}}\n\n'],
+)
+def test_stream_pcm_rejects_invalid_response_parts(body) -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text=body))
     with pytest.raises(VoiceTTSFailure):
-        synth.synthesize("", tmp_path / "x.wav")
+        list(_synth(transport).stream_pcm("你好"))
 
 
-def test_synthesize_model_error_wrapped(monkeypatch, tmp_path):
-    fake_tts = _make_fake_tts()
-    fake_tts.generate.side_effect = RuntimeError("boom")
-    _patch_sherpa(monkeypatch, fake_tts)
-    model_dir = _write_model_dir(tmp_path)
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(model_dir))
-    with pytest.raises(VoiceTTSFailure) as exc:
-        synth.synthesize("你好", tmp_path / "x.wav")
-    assert "boom" in str(exc.value) or "推理" in str(exc.value)
-
-
-def test_synthesize_load_failure_wrapped(monkeypatch, tmp_path):
-    import sys
-    fake_module = MagicMock()
-    fake_module.OfflineTts = MagicMock(side_effect=RuntimeError("model not found"))
-    fake_mc = MagicMock()
-    fake_mc.vits = MagicMock()
-    fake_module.OfflineTtsModelConfig = MagicMock(return_value=fake_mc)
-    fake_module.OfflineTtsConfig = MagicMock()
-    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_module)
-    model_dir = _write_model_dir(tmp_path)
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(model_dir))
-    with pytest.raises(VoiceTTSFailure) as exc:
-        synth.synthesize("你好", tmp_path / "x.wav")
-    assert "model not found" in str(exc.value) or "加载" in str(exc.value)
-
-
-def test_synthesize_nan_inf_raises(monkeypatch, tmp_path):
-    bad = np.array([0.0, np.nan, 0.0], dtype=np.float32)
-    fake_tts = _make_fake_tts(samples=bad)
-    _patch_sherpa(monkeypatch, fake_tts)
-    model_dir = _write_model_dir(tmp_path)
-    synth = SherpaOnnxTTSSynthesizer(model_name=str(model_dir))
-    with pytest.raises(VoiceTTSFailure):
-        synth.synthesize("hi", tmp_path / "x.wav")
+def test_stream_pcm_rejects_empty_stream() -> None:
+    transport = httpx.MockTransport(lambda _: httpx.Response(200, text="data: [DONE]\n\n"))
+    with pytest.raises(VoiceTTSFailure, match="未返回"):
+        list(_synth(transport).stream_pcm("你好"))

@@ -34,7 +34,7 @@ class VoiceASRFailure(VoiceError):
 
 
 class VoiceTTSFailure(VoiceError):
-    """Qwen3-TTS (or any TTS adapter) failed to synthesize the reply.
+    """The configured TTS adapter failed to synthesize the reply.
 
     Distinct from ``VoiceASRFailure`` so the CLI can render a
     separate, friendly user-facing message ("TTS 合成失败") without

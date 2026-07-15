@@ -544,8 +544,9 @@ class IntentRouter:
                     raw_text=text,
                 )
 
-        # 3) Volume control.
-        volume_match = re.search(r"音量.*?(\d{1,3})", normalized)
+        # 3) Volume control.  These are local playback actions: do not let
+        # the LLM acknowledge them without changing the actual player.
+        volume_match = re.search(r"(?:音量|声音).*?(\d{1,3})\s*%?", normalized)
         if volume_match:
             raw_value = int(volume_match.group(1))
             if 0 <= raw_value <= 100:
@@ -558,6 +559,30 @@ class IntentRouter:
                 type=IntentType.SET_VOLUME,
                 volume=None,
                 confidence=1.0,
+                raw_text=text,
+            )
+
+        if re.search(
+            r"(?:音量|声音).{0,6}?(?:小(?:一点)?|低(?:一点)?|调小|降低)"
+            r"|(?:调小|降低)(?:音量|声音)?(?:一点)?$"
+            r"|^小声(?:一点)?$",
+            normalized,
+        ):
+            return Intent(
+                type=IntentType.SET_VOLUME,
+                volume_delta=-15,
+                raw_text=text,
+            )
+
+        if re.search(
+            r"(?:音量|声音).{0,6}?(?:大(?:一点)?|高(?:一点)?|调大|提高)"
+            r"|(?:调大|提高)(?:音量|声音)?(?:一点)?$"
+            r"|^大声(?:一点)?$",
+            normalized,
+        ):
+            return Intent(
+                type=IntentType.SET_VOLUME,
+                volume_delta=15,
                 raw_text=text,
             )
 

@@ -75,6 +75,10 @@ class SenseVoiceRecognizer:
             raise VoiceASRFailure(f"加载 ASR 模型失败: {exc}") from exc
         return self._model
 
+    def warm_up(self) -> None:
+        """Load the model before the first microphone turn."""
+        self._load()
+
     def transcribe(self, wav_path: Path) -> TranscriptionResult:
         if wav_path is None:
             raise ValueError("wav_path is required")

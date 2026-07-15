@@ -42,6 +42,15 @@ class _FakeVAD:
         return list(self._segments)
 
 
+class _WarmableFakeVAD(_FakeVAD):
+    def __init__(self, segments: list[SpeechSegment], events: list[str]) -> None:
+        super().__init__(segments)
+        self._events = events
+
+    def warm_up(self) -> None:
+        self._events.append("vad")
+
+
 class _FakeASR:
     def __init__(
         self,
@@ -63,6 +72,17 @@ class _FakeASR:
             raise self._raise
         assert self._result is not None
         return self._result
+
+
+class _WarmableFakeASR(_FakeASR):
+    def __init__(self, events: list[str]) -> None:
+        super().__init__(
+            TranscriptionResult.from_raw("你好", text="你好", inference_seconds=0.0)
+        )
+        self._events = events
+
+    def warm_up(self) -> None:
+        self._events.append("asr")
 
 
 def _build_pipeline(
@@ -100,6 +120,27 @@ async def test_pipeline_no_speech_raises_no_speech_detected() -> None:
     pipeline, _, _, _ = _build_pipeline(vad_segments=[])
     with pytest.raises(NoSpeechDetected):
         await pipeline.capture_and_transcribe(1.0)
+
+
+@pytest.mark.asyncio
+async def test_pipeline_warm_up_loads_vad_then_asr_without_recording() -> None:
+    buffer = AudioBuffer(
+        samples=np.ones(16000, dtype=np.float32), sample_rate=16000, channels=1
+    )
+    events: list[str] = []
+    recorder = _FakeRecorder(buffer)
+    pipeline = VoicePipeline(
+        recorder=recorder,  # type: ignore[arg-type]
+        vad=_WarmableFakeVAD([], events),  # type: ignore[arg-type]
+        recognizer=_WarmableFakeASR(events),  # type: ignore[arg-type]
+        capture_sample_rate=16000,
+        asr_sample_rate=16000,
+    )
+
+    await pipeline.warm_up()
+
+    assert events == ["vad", "asr"]
+    assert recorder.calls == []
 
 
 @pytest.mark.asyncio
@@ -153,6 +194,8 @@ async def test_pipeline_padding_extends_clip() -> None:
     assert result.text == "你好"
     assert vad.paths and asr.paths
     assert vad.paths[0] != asr.paths[0]
+    assert pipeline.last_timing.capture_seconds >= 0.0
+    assert pipeline.last_timing.recognition_seconds >= 0.0
 
 
 @pytest.mark.asyncio
@@ -170,11 +213,12 @@ async def test_pipeline_uses_endpointed_capture_when_recorder_supports_it() -> N
         {
             "max_duration_seconds": 3.0,
             "start_timeout_seconds": 3.0,
-            "silence_seconds": 0.8,
-            "min_speech_seconds": 0.2,
-            "energy_threshold": 0.008,
+            "silence_seconds": 1.0,
+            "min_speech_seconds": 0.25,
+            "start_speech_seconds": 0.15,
+            "energy_threshold": 0.012,
             "chunk_ms": 50,
-            "preroll_ms": 150,
+            "preroll_ms": 400,
         }
     ]
 

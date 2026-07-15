@@ -42,9 +42,9 @@ def _settings(**overrides) -> Settings:
         voice_asr_device="cpu",
         voice_language="zh",
         voice_vad_padding_ms=200,
-        voice_tts_model="dummy",
-        voice_tts_speaker="Serena",
-        voice_tts_speed=1.0,
+        minimax_api_key="test-key",
+        minimax_tts_model="speech-2.6-turbo",
+        minimax_tts_voice_id="test-voice",
         voice_ducking_volume=20,
     )
     base.update(overrides)
@@ -52,21 +52,16 @@ def _settings(**overrides) -> Settings:
 
 
 class _FakeTTS:
+    is_streaming = True
+    sample_rate = 32000
+
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    def synthesize(self, text: str, output_path) -> float:
+    def stream_pcm(self, text: str):
         self.calls.append(text)
-        import struct
-        import wave
-        p = Path(output_path)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        with wave.open(str(p), "wb") as f:
-            f.setnchannels(1)
-            f.setsampwidth(2)
-            f.setframerate(24000)
-            f.writeframes(struct.pack("<100h", *([0] * 100)))
-        return 0.001
+        yield b"\x00\x00"
+        yield b"\x01\x00"
 
 
 class _FakeAudioPlayer:
@@ -78,6 +73,25 @@ class _FakeAudioPlayer:
         if self.should_fail:
             raise RuntimeError("playback boom")
         self.played.append(Path(path))
+
+    def play_pcm_stream(self, chunks, *, sample_rate: int) -> None:
+        if self.should_fail:
+            raise RuntimeError("playback boom")
+        self.played.append(Path(f"pcm-{sample_rate}"))
+        list(chunks)
+
+
+class _StreamingFakeTTS:
+    is_streaming = True
+    sample_rate = 32000
+
+    def __init__(self, chunks: list[bytes] | None = None) -> None:
+        self.calls: list[str] = []
+        self._chunks = chunks or [b"\x00\x00", b"\x01\x00"]
+
+    def stream_pcm(self, text: str):
+        self.calls.append(text)
+        yield from self._chunks
 
 
 class _FakeMusicService:
@@ -128,11 +142,81 @@ async def test_ducking_lowers_volume_before_tts_and_restores_after() -> None:
 
 
 @pytest.mark.asyncio
+async def test_streaming_tts_ducks_only_after_first_pcm_chunk() -> None:
+    events: list[str] = []
+
+    class _ObservedStreamingTTS(_StreamingFakeTTS):
+        def stream_pcm(self, text: str):
+            self.calls.append(text)
+            events.append("request-start")
+            yield b"\x00\x00"
+            events.append("second-chunk")
+            yield b"\x01\x00"
+
+    class _ObservedMusic(_FakeMusicService):
+        async def set_volume(self, session_id: str, volume: int) -> Any:
+            events.append(f"volume-{volume}")
+            return await super().set_volume(session_id, volume)
+
+    class _ObservedPlayer(_FakeAudioPlayer):
+        def play_pcm_stream(self, chunks, *, sample_rate: int) -> None:
+            events.append("play-start")
+            super().play_pcm_stream(chunks, sample_rate=sample_rate)
+
+    music = _ObservedMusic(status="playing", volume=60)
+    runtime = MagicMock()
+    runtime.orchestrator.music_service = music
+
+    await vc._speak_reply(
+        response_reply="测试",
+        runtime=runtime,
+        session_id="s1",
+        settings=_settings(voice_bluetooth_restore_delay=0.0),
+        tts_synthesizer=_ObservedStreamingTTS(),
+        audio_player=_ObservedPlayer(),
+    )
+
+    assert events == [
+        "request-start",
+        "volume-20",
+        "play-start",
+        "second-chunk",
+        "volume-60",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_streaming_tts_failure_before_audio_does_not_duck() -> None:
+    class _FailingStreamingTTS(_StreamingFakeTTS):
+        def stream_pcm(self, text: str):
+            self.calls.append(text)
+            from app.voice.errors import VoiceTTSFailure
+
+            raise VoiceTTSFailure("network down")
+            yield b""  # pragma: no cover
+
+    music = _FakeMusicService(status="playing", volume=60)
+    runtime = MagicMock()
+    runtime.orchestrator.music_service = music
+
+    await vc._speak_reply(
+        response_reply="测试",
+        runtime=runtime,
+        session_id="s1",
+        settings=_settings(voice_bluetooth_restore_delay=0.0),
+        tts_synthesizer=_FailingStreamingTTS(),
+        audio_player=_FakeAudioPlayer(),
+    )
+
+    assert music.set_volume_calls == []
+
+
+@pytest.mark.asyncio
 async def test_ducking_bluetooth_restore_delay_observes_config(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The configured voice_bluetooth_restore_delay is taken via
-    ``asyncio.sleep`` between ``play_wav`` returning and the volume
+    ``asyncio.sleep`` between voice playback returning and the volume
     restore call.
     """
     music = _FakeMusicService(status="playing", volume=60)
@@ -172,7 +256,7 @@ async def test_ducking_bluetooth_restore_delay_observes_config(
 async def test_ducking_bluetooth_restore_delay_runs_on_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Even when ``play_wav`` raises, the bluetooth delay + volume
+    """Even when voice playback raises, the bluetooth delay + volume
     restore still execute inside ``finally``.
     """
     music = _FakeMusicService(status="playing", volume=60)
@@ -401,14 +485,14 @@ async def test_successful_playback_reply_waits_until_tts_has_finished() -> None:
             return True
 
     class _EventTTS(_FakeTTS):
-        def synthesize(self, text: str, output_path) -> float:
+        def stream_pcm(self, text: str):
             events.append("tts-synthesize")
-            return super().synthesize(text, output_path)
+            yield from super().stream_pcm(text)
 
     class _EventAudio(_FakeAudioPlayer):
-        def play_wav(self, path) -> None:
+        def play_pcm_stream(self, chunks, *, sample_rate: int) -> None:
             events.append("tts-play")
-            super().play_wav(path)
+            super().play_pcm_stream(chunks, sample_rate=sample_rate)
 
     music = _CoordinatedMusic(status="playing")
     runtime = MagicMock()
@@ -427,7 +511,8 @@ async def test_successful_playback_reply_waits_until_tts_has_finished() -> None:
         "u1",
         "s1",
         "播放晴天",
-        capture_asr_seconds=0.0,
+        capture_seconds=0.0,
+        recognition_seconds=0.0,
         turn_started=0.0,
         tts_synthesizer=_EventTTS(),
         audio_player=_EventAudio(),

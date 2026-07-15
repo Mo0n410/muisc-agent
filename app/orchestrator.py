@@ -148,6 +148,7 @@ class Orchestrator:
             session_id in self._pending_recommendations
             and self._is_confirmation(clean_text)
         )
+        is_random_play = self._is_random_play_request(clean_text)
         is_change_track = self._is_change_track_request(clean_text)
         is_exclude_current_artist = self._is_exclude_current_artist_request(clean_text)
         selection_index = self._recommendation_selection_index(clean_text)
@@ -182,7 +183,12 @@ class Orchestrator:
         self._conversations.add_message(session_id, user_id, "user", clean_text)
 
         # 4) Dispatch.
-        if is_exclude_current_artist:
+        if is_random_play:
+            intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
+            reply, tracks, playback = await self._handle_random_play(
+                user_id, session_id, clean_text
+            )
+        elif is_exclude_current_artist:
             intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
             reply, tracks, playback = await self._handle_exclude_current_artist(
                 user_id, session_id, clean_text, history
@@ -314,7 +320,13 @@ class Orchestrator:
                 )
                 playback = await self._music.snapshot_dto(session_id)
                 if tracks:
-                    reply = self._store_recommendation(session_id, tracks)
+                    if requested_count is None:
+                        intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
+                        reply, tracks, playback = await self._play_recommendation_immediately(
+                            user_id, session_id, tracks[0]
+                        )
+                    else:
+                        reply = self._store_recommendation(session_id, tracks)
                 else:
                     reply, _, _ = await self._handle_chat(
                         user_id, session_id, clean_text, history
@@ -328,6 +340,11 @@ class Orchestrator:
                         exclude_tracks=recent_tracks,
                         fallback_session_id=session_id,
                     )
+                    if tracks and requested_count is None:
+                        intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
+                        reply, tracks, playback = await self._play_recommendation_immediately(
+                            user_id, session_id, tracks[0]
+                        )
             else:
                 reply, tracks, playback = await self._handle_chat(
                     user_id, session_id, clean_text, history
@@ -450,6 +467,22 @@ class Orchestrator:
         if normalized.startswith(("换一首", "换首歌", "换首", "换个歌", "换歌")):
             return True
         return bool(re.fullmatch(r"来一首类似刚才那首(?:的(?:歌)?)?", normalized))
+
+    @staticmethod
+    def _is_random_play_request(text: str) -> bool:
+        """Recognise an explicit request to start an arbitrary song locally.
+
+        This stays narrow so ordinary chat such as ``随便聊聊`` cannot start
+        playback. Random play is not a title search: it must use the curated,
+        URL-verified recommendation source.
+        """
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        return bool(
+            re.fullmatch(
+                r"(?:给我|帮我)?(?:随便|随机|任意)(?:播放|放|来)?(?:一|1)?首?(?:歌|歌曲|音乐)?",
+                normalized,
+            )
+        )
 
     @staticmethod
     def _is_exclude_current_artist_request(text: str) -> bool:
@@ -816,12 +849,57 @@ class Orchestrator:
         self._record_playback(user_id=user_id, session_id=session_id, result=result)
         return result.reply, result.tracks, result.playback
 
+    async def _handle_random_play(
+        self, user_id: str, session_id: str, text: str
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO]:
+        """Pick and immediately play one verified chart/playlist candidate."""
+        playback = await self._music.snapshot_dto(session_id)
+        recent_tracks = list(self._recent_recommendations.get(session_id, []))
+        recent_tracks.extend(self._played_tracks_by_session.get(session_id, []))
+        preferences = self._preferences.list_for_user(
+            user_id, limit=self._max_preferences
+        )
+        tracks = await self._music.curated_recommendation_tracks(
+            self._recommendation_playlist_tag(text, preferences),
+            limit=1,
+            exclude_track=playback.current_track,
+            exclude_tracks=recent_tracks,
+        )
+        if not tracks:
+            self._pending_recommendations.pop(session_id, None)
+            return (
+                "暂时没有找到可播放的歌曲，请稍后再试。",
+                [],
+                await self._music.snapshot_dto(session_id),
+            )
+        return await self._play_recommendation_immediately(user_id, session_id, tracks[0])
+
     async def _handle_confirm_play(
         self, user_id: str, session_id: str, pending: TrackDTO
     ) -> tuple[str, list, PlaybackStateDTO]:
         result = await self._music.play_recommendation(session_id, pending)
         self._record_playback(user_id=user_id, session_id=session_id, result=result)
         return result.reply, [], result.playback
+
+    async def _play_recommendation_immediately(
+        self, user_id: str, session_id: str, track: TrackDTO
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO]:
+        """Start a single verified recommendation without a confirmation turn.
+
+        A one-song recommendation is an explicit request to hear something,
+        so it should complete the same local playback action as ``换一首``.
+        Keep the track as a recent local referent, but never leave it armed in
+        the confirmation slot. The compact reply also shortens TTS latency.
+        """
+        self._pending_recommendations.pop(session_id, None)
+        self._recent_recommendations[session_id] = [track]
+        result = await self._music.play_recommendation(session_id, track)
+        self._record_playback(user_id=user_id, session_id=session_id, result=result)
+
+        current = result.playback.current_track
+        if result.playback.status == "playing" and current is not None:
+            return f"正在播放：{current.name}", [], result.playback
+        return result.reply, result.tracks, result.playback
 
     async def _handle_exclude_current_artist(
         self,
@@ -988,9 +1066,13 @@ class Orchestrator:
     async def _handle_volume(
         self, session_id: str, intent: Intent
     ) -> tuple[str, list, PlaybackStateDTO]:
-        if intent.volume is None:
+        volume = intent.volume
+        if volume is None and intent.volume_delta is not None:
+            playback = await self._music.snapshot_dto(session_id)
+            volume = max(0, min(100, playback.volume + intent.volume_delta))
+        if volume is None:
             return "请使用 0～100 之间的阿拉伯数字设置音量。", [], await self._music.snapshot_dto(session_id)
-        result = await self._music.set_volume(session_id, intent.volume)
+        result = await self._music.set_volume(session_id, volume)
         return result.reply, [], result.playback
 
     async def _handle_now_playing(

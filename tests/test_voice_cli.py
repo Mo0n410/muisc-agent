@@ -164,6 +164,28 @@ def test_cli_success(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixt
     assert "Traceback" not in err
 
 
+def test_cli_once_prints_separate_capture_and_recognition_timings(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app.voice.models import TranscriptionResult
+    from app.voice.pipeline import VoicePipelineTiming
+
+    wired = _wire_pipeline(
+        monkeypatch,
+        TranscriptionResult.from_raw("你好", text="你好", inference_seconds=0.1),
+    )
+    wired["pipeline"].last_timing = VoicePipelineTiming(
+        capture_seconds=1.25,
+        recognition_seconds=0.75,
+    )
+    _patch_settings(monkeypatch, _settings())
+
+    assert main(["--once"]) == EXIT_OK
+    output = capsys.readouterr().out
+    assert "capture_elapsed=1.250s" in output
+    assert "recognition_elapsed=0.750s" in output
+
+
 def test_cli_no_speech_exits_2(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -414,6 +436,12 @@ def test_cli_duration_override_reaches_pipeline(
     rc = main(["--once", "--duration", "3.5"])
     assert rc == EXIT_OK
     assert seen["duration"] == 3.5
+
+
+def test_settings_accepts_a_stable_input_device_name() -> None:
+    settings = Settings(_env_file=None, voice_input_device="WXMH mini")
+
+    assert settings.voice_input_device == "WXMH mini"
 
 
 def test_cli_once_is_required(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -14,7 +14,9 @@ from __future__ import annotations
 import asyncio
 import logging
 import tempfile
+import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -33,6 +35,14 @@ from app.voice.resampler import resample_audio
 from app.voice.vad import VoiceActivityDetector
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class VoicePipelineTiming:
+    """Wall-clock timings for the latest capture and recognition pass."""
+
+    capture_seconds: float = 0.0
+    recognition_seconds: float = 0.0
 
 
 def _import_soundfile() -> Any:
@@ -57,13 +67,15 @@ class VoicePipeline:
         capture_sample_rate: int,
         asr_sample_rate: int,
         vad_padding_ms: int = 200,
-        endpoint_start_timeout_seconds: float = 6.0,
-        endpoint_silence_seconds: float = 0.8,
-        endpoint_min_speech_seconds: float = 0.2,
-        endpoint_energy_threshold: float = 0.008,
+        endpoint_start_timeout_seconds: float = 3.0,
+        endpoint_silence_seconds: float = 1.0,
+        endpoint_min_speech_seconds: float = 0.25,
+        endpoint_start_speech_seconds: float = 0.15,
+        endpoint_energy_threshold: float = 0.012,
         endpoint_chunk_ms: int = 50,
-        endpoint_preroll_ms: int = 150,
+        endpoint_preroll_ms: int = 400,
         recordings_directory: Path | None = None,
+        save_processed_recordings: bool = True,
     ) -> None:
         if capture_sample_rate <= 0:
             raise ValueError(f"capture_sample_rate must be > 0, got {capture_sample_rate}")
@@ -77,6 +89,8 @@ class VoicePipeline:
             raise ValueError("endpoint_silence_seconds must be > 0")
         if endpoint_min_speech_seconds < 0:
             raise ValueError("endpoint_min_speech_seconds must be >= 0")
+        if endpoint_start_speech_seconds < 0:
+            raise ValueError("endpoint_start_speech_seconds must be >= 0")
         if not 0 < endpoint_energy_threshold <= 1:
             raise ValueError("endpoint_energy_threshold must be in (0, 1]")
         if endpoint_chunk_ms <= 0:
@@ -92,42 +106,93 @@ class VoicePipeline:
         self._endpoint_start_timeout_seconds = endpoint_start_timeout_seconds
         self._endpoint_silence_seconds = endpoint_silence_seconds
         self._endpoint_min_speech_seconds = endpoint_min_speech_seconds
+        self._endpoint_start_speech_seconds = endpoint_start_speech_seconds
         self._endpoint_energy_threshold = endpoint_energy_threshold
         self._endpoint_chunk_ms = endpoint_chunk_ms
         self._endpoint_preroll_ms = endpoint_preroll_ms
         self._recordings_directory = recordings_directory
+        self._save_processed_recordings = bool(save_processed_recordings)
         self._last_recording_path: Path | None = None
+        self._last_timing = VoicePipelineTiming()
 
     @property
     def last_recording_path(self) -> Path | None:
         """Path of the most recently archived microphone input, if enabled."""
         return self._last_recording_path
 
+    @property
+    def last_timing(self) -> VoicePipelineTiming:
+        """Measured capture and recognition durations for the latest turn."""
+        return self._last_timing
+
+    async def warm_up(self) -> None:
+        """Load VAD and ASR models without opening the microphone.
+
+        Test doubles and third-party adapters need not implement a warm-up
+        hook; production FunASR adapters do, and their exceptions deliberately
+        abort assistant startup.
+        """
+        for adapter in (self._vad, self._recognizer):
+            warm_up = getattr(adapter, "warm_up", None)
+            if callable(warm_up):
+                await asyncio.to_thread(warm_up)
+
     async def capture_and_transcribe(
         self,
         duration_seconds: float,
     ) -> TranscriptionResult:
+        self._last_timing = VoicePipelineTiming()
         # 1) Capture. SoundDeviceRecorder provides endpointed capture;
         # keep the fixed-window fallback for small test doubles and external
         # AudioRecorder implementations that have not adopted it yet.
-        endpoint_capture = getattr(self._recorder, "record_until_silence", None)
-        if callable(endpoint_capture):
-            raw_buffer = await endpoint_capture(
-                max_duration_seconds=duration_seconds,
-                start_timeout_seconds=min(self._endpoint_start_timeout_seconds, duration_seconds),
-                silence_seconds=self._endpoint_silence_seconds,
-                min_speech_seconds=self._endpoint_min_speech_seconds,
-                energy_threshold=self._endpoint_energy_threshold,
-                chunk_ms=self._endpoint_chunk_ms,
-                preroll_ms=self._endpoint_preroll_ms,
+        capture_started = time.perf_counter()
+        try:
+            endpoint_capture = getattr(self._recorder, "record_until_silence", None)
+            if callable(endpoint_capture):
+                raw_buffer = await endpoint_capture(
+                    max_duration_seconds=duration_seconds,
+                    start_timeout_seconds=min(
+                        self._endpoint_start_timeout_seconds, duration_seconds
+                    ),
+                    silence_seconds=self._endpoint_silence_seconds,
+                    min_speech_seconds=self._endpoint_min_speech_seconds,
+                    start_speech_seconds=self._endpoint_start_speech_seconds,
+                    energy_threshold=self._endpoint_energy_threshold,
+                    chunk_ms=self._endpoint_chunk_ms,
+                    preroll_ms=self._endpoint_preroll_ms,
+                )
+            else:
+                raw_buffer = await self._recorder.record(duration_seconds)
+        finally:
+            self._last_timing = VoicePipelineTiming(
+                capture_seconds=time.perf_counter() - capture_started
             )
-        else:
-            raw_buffer = await self._recorder.record(duration_seconds)
+
+        recognition_started = time.perf_counter()
+        try:
+            return await self._recognize_captured_buffer(raw_buffer)
+        finally:
+            self._last_timing = VoicePipelineTiming(
+                capture_seconds=self._last_timing.capture_seconds,
+                recognition_seconds=time.perf_counter() - recognition_started,
+            )
+
+    async def _recognize_captured_buffer(
+        self,
+        raw_buffer: AudioBuffer,
+    ) -> TranscriptionResult:
         if raw_buffer.sample_rate != self._capture_sample_rate:
             raise VoiceRecordingError(
                 f"录音采样率 {raw_buffer.sample_rate} 与配置 {self._capture_sample_rate} 不一致"
             )
-        self._archive_raw_capture(raw_buffer)
+        # ``SoundDeviceRecorder`` retains the corresponding untouched capture
+        # for calibration. The processed buffer is what endpointing, VAD and
+        # ASR consume. Keeping both locally makes recognition regressions
+        # diagnosable without pretending the raw microphone signal was used.
+        original_buffer = getattr(self._recorder, "last_raw_buffer", None) or raw_buffer
+        self._archive_capture(original_buffer, kind="input", primary=True)
+        if self._save_processed_recordings and original_buffer is not raw_buffer:
+            self._archive_capture(raw_buffer, kind="processed", primary=False)
 
         # 2) Resample to 16 kHz for VAD + ASR.
         asr_buffer = resample_audio(raw_buffer, self._asr_sample_rate)
@@ -167,7 +232,7 @@ class VoicePipeline:
 
     # ---------------------------------------------------------------- helpers
 
-    def _archive_raw_capture(self, buffer: AudioBuffer) -> None:
+    def _archive_capture(self, buffer: AudioBuffer, *, kind: str, primary: bool) -> None:
         """Best-effort archive of microphone input for local inspection.
 
         The archive is written before VAD so recordings remain available when
@@ -182,14 +247,16 @@ class VoicePipeline:
             directory = self._recordings_directory.expanduser()
             directory.mkdir(parents=True, exist_ok=True)
             timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-            target = directory / f"input-{timestamp}-{uuid.uuid4().hex[:8]}.wav"
+            target = directory / f"{kind}-{timestamp}-{uuid.uuid4().hex[:8]}.wav"
             temporary = target.with_suffix(".tmp.wav")
             self._write_wav(buffer, temporary)
             temporary.replace(target)
-            self._last_recording_path = target.resolve()
+            if primary:
+                self._last_recording_path = target.resolve()
             logger.info(
-                "archived microphone input: %s (%.2f s)",
-                self._last_recording_path,
+                "archived %s microphone capture: %s (%.2f s)",
+                kind,
+                target.resolve(),
                 buffer.duration_seconds,
             )
         except Exception as exc:  # noqa: BLE001

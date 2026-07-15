@@ -14,19 +14,19 @@ def test_numbered_recommendations_are_compact_for_speech() -> None:
 def test_single_recommendation_keeps_only_title_for_speech() -> None:
     reply = "我推荐《Perfect (Live)》- Ed Sheeran，需要直接播放吗？"
 
-    assert prepare_speech_text(reply) == "推荐 perfect，需要播放吗？"
+    assert prepare_speech_text(reply) == "推荐 Perfect，需要播放吗？"
 
 
-def test_playback_acknowledgement_omits_artist_and_normalises_english() -> None:
+def test_playback_acknowledgement_omits_artist_and_preserves_english() -> None:
     reply = "正在播放：Shape Of You (Live) - Ed Sheeran"
 
-    assert prepare_speech_text(reply) == "正在播放 shape of you。"
+    assert prepare_speech_text(reply) == "正在播放 Shape Of You。"
 
 
-def test_unsupported_song_script_becomes_a_short_spoken_description() -> None:
+def test_non_chinese_song_title_is_preserved_for_the_provider() -> None:
     reply = "我推荐《처음 그날》- My Little Memory，需要直接播放吗？"
 
-    assert prepare_speech_text(reply) == "推荐一首外语歌曲，需要播放吗？"
+    assert prepare_speech_text(reply) == "推荐 처음 그날，需要播放吗？"
 
 
 def test_long_chat_reply_is_truncated_at_a_natural_boundary() -> None:

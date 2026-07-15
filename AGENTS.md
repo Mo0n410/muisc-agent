@@ -16,7 +16,7 @@
 
 ```text
 麦克风 → 重采样 → FSMN-VAD → SenseVoiceSmall ASR
-→ Orchestrator → 音乐动作或聊天回复 → Sherpa-Onnx TTS → 音乐 ducking
+→ Orchestrator → 音乐动作或聊天回复 → MiniMax 流式 TTS → 音乐 ducking
 ```
 
 ## 阶段与当前状态
@@ -24,39 +24,37 @@
 项目采用四阶段，不要恢复已取消的“阶段五：迁移地瓜 X5”。
 
 - **阶段一：文本业务闭环** — 已完成并通过已知冒烟测试。包括搜索/播放、播放控制、Gemini 闲聊、短期上下文、长期偏好记忆、用户与 Session 隔离、CLI 和 FastAPI。
-- **阶段二：接入语音** — 主体链路已接通：麦克风、重采样、VAD、ASR、Orchestrator、真实语音触发播放；TTS 已从 Qwen3TTSSynthesizer 替换为 Sherpa-Onnx。
+- **阶段二：接入语音** — 主体链路已接通：麦克风、重采样、VAD、ASR、Orchestrator、真实语音触发播放；生产播报使用 MiniMax 流式 TTS。
 - **阶段三：完善多轮记忆** — 已推进：已接入单首/列表式推荐确认播放、播放历史记录/查询、会话内歌曲指代、条件换歌、真实播放偏好统计、持久化会话摘要及长期偏好查询/保守提取；后续仅补充更复杂槽位与人工场景验收。
-- **阶段四：音频工程化** — 后续进行：KWS、AEC、NS/AGC、打断、流式 Gemini/TTS，以及统一音频协调。
+- **阶段四：音频工程化** — 后续进行：KWS、AEC、更高级的 NS/AGC、打断、流式 Gemini，以及统一音频协调。
 
 ### 当前最高优先级
 
-Sherpa-Onnx TTS 的核心链路修复已完成，仍需在实际音箱/蓝牙设备上人工听感验收。优先确认：
+MiniMax 是唯一的生产播报引擎，使用 `https://api.minimaxi.com/v1/t2a_v2` 的 PCM 流。启动语音助手前，
+本地 `.env` 必须设置 `MINIMAX_API_KEY`；默认 `MINIMAX_TTS_VOICE_ID=male-qn-qingse`，全程使用同一个支持
+中英混读的音色。`MINIMAX_TTS_SAMPLE_RATE` 必须与声卡流输出采样率一致。
+首个有效 PCM 分片到达后才 duck 音乐；接口失败时保留终端文字回复、跳过播报、不回退本地 TTS，并恢复本轮音乐状态。
 
-1. MeloTTS 使用 `lexicon.txt` 和模型自带 `dict/`，不能把模型根目录误传给 `data_dir`；
-2. WAV 和播放均使用模型真实输出采样率；
-3. `float32`（通常范围 `[-1, 1]`）与 `int16` 不能混用；
-4. model、tokens、lexicon、dict、`speaker_id`、`speed` 匹配。
-
-本轮已修复：TTS 配置的 `data_dir`/`dict_dir`、sounddevice 播放采样率、整数 PCM 归一化和 TTS 音频元数据诊断日志。
-
-语音 CLI 使用按回车触发的自动端点采集：回车后立即监听，检测到语音才开始保留音频，
-说完静音约 `0.8` 秒后自动送入 FSMN-VAD 和 ASR。`VOICE_RECORD_SECONDS=12` 是最长保护上限，
-不再是固定录音窗口；`VOICE_ENDPOINT_START_TIMEOUT_SECONDS`、
-`VOICE_ENDPOINT_SILENCE_SECONDS`、`VOICE_ENDPOINT_ENERGY_THRESHOLD` 和
-`VOICE_ENDPOINT_CHUNK_MS` 可按设备噪声和说话习惯调整；`VOICE_ENDPOINT_PREROLL_MS`
-保留语音开始前极短的音频，避免截掉第一个音节。该实时能量门只负责控制麦克风开关，
-最终语音段仍由 FSMN-VAD 验证和裁剪。`voice_cli --assistant` 中，空回车触发一轮语音采集；
-默认会把每轮实际采集到的原始麦克风输入保存为本地 WAV，路径由
+语音 CLI 使用按回车触发的自动端点采集：回车后播放短提示音，仅等待 `3` 秒内的有效开口；
+起始要求约 `150ms` 连续高于自适应噪声门，避免单个杂音/远处人声触发。确认起始后保留
+`400ms` 预录，结束静音约 `1.2` 秒后送入 FSMN-VAD 和 ASR。`VOICE_RECORD_SECONDS=12` 是最长
+保护上限，不是固定录音窗口；相关参数均可通过 `VOICE_ENDPOINT_*` 配置校准。采集块会先经过
+本地高通、保守噪声门；AGC 只在连续语音起始已确认后启用，不能把待判定的环境声抬高为语音。
+该实时门只控制麦克风开关，最终语音段仍由 FSMN-VAD 验证和裁剪。当前 Apple Silicon/macOS +
+Python 3.14 无法构建上游 `webrtc-audio-processing`（其发布包仅含旧 Linux 构建配置），不要把它
+标记为已启用或加入依赖；待选择维护中的跨平台绑定后再替换 `app.voice.preprocessor` 的实现。
+`voice_cli --assistant` 中，空回车触发一轮语音采集；默认会把每轮实际采集到的原始麦克风输入和
+处理后输入分别保存为本地 WAV，路径由
 `VOICE_RECORDINGS_DIR`（默认 `data/voice-recordings/`）指定；可用
-`VOICE_SAVE_RECORDINGS=false` 关闭。归档发生在 VAD/ASR 前，因此即使识别失败也可回听排查，
-且保存失败不会中断本轮对话。
+`VOICE_SAVE_RECORDINGS=false` 关闭全部归档、`VOICE_SAVE_PROCESSED_RECORDINGS=false` 只关闭处理后
+副本。归档发生在 VAD/ASR 前，因此即使识别失败也可回听排查，且保存失败不会中断本轮对话。
 直接键入任意非命令文本则跳过麦克风/ASR，进入同一个 `Orchestrator.handle(user_id, session_id, text)`，
 回复仍会 TTS 播报。两种输入方式在同一 `user_id/session_id` 下共享多轮上下文、待确认歌曲、偏好和播放历史；
 只有语音额外受端点检测、VAD、ASR 和识别文本清洗影响。每轮播报结束后输出采集/识别、业务处理、TTS 合成、
 TTS 播放和总耗时。终端保持完整回复，TTS 则播报单独生成的精简文本（默认最多 60 字）：列表只读选择提示，
-播放/推荐提示优先只读歌名；英文词会按模型词典的小写形式处理，当前 Melo 模型不支持的文字会避免逐字硬读。
+播放/推荐提示优先只读歌名；播报文本保留英文大小写与外语歌名，由 MiniMax 的单一音色处理自然中英混读。
 对成功启动、切换、上一/下一首或恢复播放的语音回合，歌曲会先被内部暂停，待整段 TTS 播报结束后才恢复，
-避免“正在播放”与歌曲重叠；普通聊天播报仍采用 ducking。TTS 完成后才 duck 音乐，避免播放器控制挡在合成前；
+避免“正在播放”与歌曲重叠；普通聊天播报仍采用 ducking。MiniMax 返回首段可播放音频后才 duck 音乐，避免网络等待期间降低音量；
 Gemini 默认语音回复应控制在 50 字以内。
 
 ## 不可违反的业务约束
@@ -75,8 +73,8 @@ Gemini 默认语音回复应控制在 50 字以内。
 - 会话摘要是本地、可审计的旧对话压缩：仅在旧消息超过最近上下文窗口后保存，并在后续 LLM 调用前附加；最近消息保留原文，摘要按 `(user_id, session_id)` 隔离，且不会写入用户偏好或虚构音乐动作。
 - “你记得我喜欢什么吗 / 我的偏好是什么 / 查询喜好”等明确查询只读取本地显式保存的偏好，按用户隔离；不得用播放统计、会话摘要或 LLM 推断冒充长期记忆。
 - 长期偏好提取仅接受“我一直/平时/通常喜欢（听）或不爱听 X”这类持续性自述，和既有的显式“记住我喜欢 X”；持续性自述可与明确推荐请求同句出现，必须先本地写入再推荐。一次性点歌、搜索、推荐和播放统计不得自动写入偏好。
-- 音频处理不得随意硬编码 sample rate；WAV 元数据必须写真实采样率。
-- TTS 诊断应尽量输出 sample rate、dtype、shape、min/max、duration。
+- 音频处理不得随意硬编码 sample rate；MiniMax PCM 使用 `MINIMAX_TTS_SAMPLE_RATE`、单声道、`int16` little-endian。
+- TTS 诊断应尽量输出首包、播放和总时长；不得记录 API key 或完整鉴权头。
 - 播报时降低音乐音量，结束后恢复；阶段四能力暂不提前扩张。
 
 ## 修改与协作规则

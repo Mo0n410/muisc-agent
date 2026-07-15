@@ -24,10 +24,10 @@ import argparse
 import asyncio
 import logging
 import re
-import tempfile
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -88,6 +88,14 @@ _CN_PUNCT_RUN = re.compile(r"[。！？]+\s*$")
 _ASCII_DOTS_RUN = re.compile(r"\.{2,}\s*$")
 _ASCII_DOT_END = re.compile(r"(?<![A-Za-z0-9])\.\s*$")
 
+# These corrections are deliberately narrow and are only applied to
+# microphone transcripts. They cover confirmed SenseVoice homophone errors
+# where the intended request is unambiguous; terminal text input remains
+# literal and is never passed through this mapping.
+_VOICE_HIGH_CONFIDENCE_CORRECTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^给我介绍个诚实$"), "给我介绍个城市"),
+)
+
 
 # ---------------------------------------------------------------- CLI parsing
 
@@ -121,9 +129,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--device",
-        type=int,
         default=None,
-        help="Override VOICE_INPUT_DEVICE (PortAudio device index).",
+        help="Override VOICE_INPUT_DEVICE (PortAudio device name or index).",
     )
     parser.add_argument(
         "--user-id",
@@ -146,7 +153,10 @@ def _resolve_settings(args: argparse.Namespace, settings: Settings) -> Settings:
             raise SystemExit(f"--duration must be in (0, 60], got {args.duration}")
         overrides["voice_record_seconds"] = float(args.duration)
     if args.device is not None:
-        overrides["voice_input_device"] = int(args.device)
+        device = args.device.strip()
+        if not device:
+            raise SystemExit("--device must be a non-empty PortAudio device name or index")
+        overrides["voice_input_device"] = int(device) if device.isdecimal() else device
     if not overrides:
         return settings
     return settings.model_copy(update=overrides)
@@ -173,6 +183,11 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
         sample_rate=settings.voice_capture_sample_rate,
         channels=settings.voice_channels,
         dtype="float32",
+        noise_suppression=settings.voice_noise_suppression,
+        automatic_gain_control=settings.voice_automatic_gain_control,
+        highpass_hz=settings.voice_highpass_hz,
+        agc_target_rms=settings.voice_agc_target_rms,
+        noise_multiplier=settings.voice_endpoint_noise_multiplier,
     )
     vad = FunASRVAD(
         model_name=settings.voice_vad_model,
@@ -201,12 +216,14 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
         endpoint_start_timeout_seconds=settings.voice_endpoint_start_timeout_seconds,
         endpoint_silence_seconds=settings.voice_endpoint_silence_seconds,
         endpoint_min_speech_seconds=settings.voice_endpoint_min_speech_seconds,
+        endpoint_start_speech_seconds=settings.voice_endpoint_start_speech_seconds,
         endpoint_energy_threshold=settings.voice_endpoint_energy_threshold,
         endpoint_chunk_ms=settings.voice_endpoint_chunk_ms,
         endpoint_preroll_ms=settings.voice_endpoint_preroll_ms,
         recordings_directory=(
             Path(settings.voice_recordings_dir) if settings.voice_save_recordings else None
         ),
+        save_processed_recordings=settings.voice_save_processed_recordings,
     )
 
 
@@ -276,6 +293,15 @@ def _normalize_transcript(text: str) -> str:
     return cleaned
 
 
+def _correct_voice_transcript(text: str) -> str:
+    """Apply only explicit, high-confidence ASR corrections to voice input."""
+    for pattern, replacement in _VOICE_HIGH_CONFIDENCE_CORRECTIONS:
+        if pattern.fullmatch(text):
+            logger.info("voice transcript corrected: %r -> %r", text, replacement)
+            return replacement
+    return text
+
+
 # ---------------------------------------------------------------- --once
 
 
@@ -287,7 +313,7 @@ async def _run_once(settings: Settings) -> int:
         print(message)
         return code
 
-    await _announce_recording_start()
+    await _announce_recording_start(settings)
     capture_started = time.perf_counter()
 
     try:
@@ -304,12 +330,16 @@ async def _run_once(settings: Settings) -> int:
 
     _print_saved_recording_path(pipeline)
     capture_elapsed = time.perf_counter() - capture_started
+    capture_seconds, recognition_seconds = _pipeline_stage_timings(
+        pipeline, fallback_total_seconds=capture_elapsed
+    )
     print(f"识别结果：{result.text}")
     print(
         f"capture_sample_rate={settings.voice_capture_sample_rate} "
         f"asr_sample_rate={settings.voice_asr_sample_rate} "
         f"max_duration={settings.voice_record_seconds}s "
-        f"capture_asr_elapsed={capture_elapsed:.3f}s "
+        f"capture_elapsed={capture_seconds:.3f}s "
+        f"recognition_elapsed={recognition_seconds:.3f}s "
         f"asr_inference={result.inference_seconds:.3f}s"
     )
     return EXIT_OK
@@ -340,6 +370,17 @@ async def _run_assistant(
         print(message)
         return code
 
+    print("正在加载语音识别模型...")
+    try:
+        warm_up = getattr(pipeline, "warm_up", None)
+        if callable(warm_up):
+            await warm_up()
+    except Exception as exc:  # noqa: BLE001
+        # Startup is fail-fast: do not construct the runtime or enter the
+        # input loop when local speech recognition cannot be initialized.
+        print(f"语音助手启动失败：{exc}")
+        return EXIT_STARTUP_ERROR
+
     # The runtime builder is bound at module import time so tests can
     # ``monkeypatch.setattr(vc_mod, "build_application_runtime",
     # fake_builder)`` and we will pick the fake up here.
@@ -361,9 +402,8 @@ async def _run_assistant(
         print(f"语音助手启动失败：{exc}")
         return EXIT_STARTUP_ERROR
 
-    # TTS adapter + local WAV player. These are injected so the test
-    # suite can swap them out with fakes; the defaults are the
-    # production implementations.
+    # TTS adapter + local audio player. These are injected so the test suite
+    # can swap them out with fakes; production uses MiniMax streaming PCM.
     # Allow the runtime to carry a pre-injected TTS / audio player
     # (used by tests). If absent, build the real production adapters.
     if tts_synthesizer is None:
@@ -372,13 +412,18 @@ async def _run_assistant(
         audio_player = getattr(runtime, "audio_player", None)
     if tts_synthesizer is None or audio_player is None:
         from app.voice.audio_player import VoiceAudioPlayer  # noqa: WPS433
-        from app.voice.tts import SherpaOnnxTTSSynthesizer  # noqa: WPS433
+        from app.voice.tts import MiniMaxStreamingTTSSynthesizer  # noqa: WPS433
 
         if tts_synthesizer is None:
-            tts_synthesizer = SherpaOnnxTTSSynthesizer(
-                model_name=settings.voice_tts_model,
-                speaker_id=settings.voice_tts_speaker_id,
-                speed=settings.voice_tts_speed,
+            tts_synthesizer = MiniMaxStreamingTTSSynthesizer(
+                api_key=settings.minimax_api_key,
+                model=settings.minimax_tts_model,
+                voice_id=settings.minimax_tts_voice_id,
+                sample_rate=settings.minimax_tts_sample_rate,
+                base_url=settings.minimax_tts_base_url,
+                connect_timeout_seconds=settings.minimax_tts_connect_timeout_seconds,
+                first_audio_timeout_seconds=settings.minimax_tts_first_audio_timeout_seconds,
+                read_timeout_seconds=settings.minimax_tts_read_timeout_seconds,
             )
         if audio_player is None:
             audio_player = VoiceAudioPlayer()
@@ -476,17 +521,41 @@ async def _default_input_reader() -> Callable[[], Awaitable[str]]:
     return _read
 
 
-async def _announce_recording_start() -> None:
-    """Announce the capture transition without adding default latency."""
+async def _announce_recording_start(settings: Settings | None = None) -> None:
+    """Give a short audible cue, then begin the deliberate-speech window."""
     if PRE_RECORD_DELAY_SECONDS > 0:
         print(f"{PRE_RECORD_DELAY_SECONDS:g} 秒后开始录音……")
         await asyncio.sleep(PRE_RECORD_DELAY_SECONDS)
+    if settings is None or settings.voice_start_tone:
+        await _play_start_tone()
     print("开始录音，请说话；说完后会自动识别。")
+
+
+async def _play_start_tone() -> None:
+    """Best-effort 70 ms cue; an unavailable output device must not block input."""
+    try:
+        import numpy as np  # type: ignore[import-not-found]
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        sample_rate = 16_000
+        samples = np.arange(int(sample_rate * 0.07), dtype=np.float32)
+        tone = 0.08 * np.sin(2 * np.pi * 880.0 * samples / sample_rate)
+
+        def _play() -> None:
+            sd.play(tone, samplerate=sample_rate)
+            sd.wait()
+
+        await asyncio.to_thread(_play)
+    except Exception as exc:  # noqa: BLE001
+        # The terminal text cue is sufficient on headless or output-less
+        # setups. Do not fail a microphone turn because playback is absent.
+        logger.debug("unable to play voice capture start tone: %s", exc)
 
 
 def _print_turn_timing(
     *,
-    capture_asr_seconds: float,
+    capture_seconds: float,
+    recognition_seconds: float,
     orchestrator_seconds: float,
     tts_synthesis_seconds: float,
     tts_playback_seconds: float,
@@ -495,12 +564,32 @@ def _print_turn_timing(
     """Print safe per-stage wall-clock timings for a completed assistant turn."""
     print(
         "本轮耗时："
-        f"采集/识别 {capture_asr_seconds:.3f}s，"
+        f"采集 {capture_seconds:.3f}s，"
+        f"识别 {recognition_seconds:.3f}s，"
         f"处理 {orchestrator_seconds:.3f}s，"
         f"TTS 合成 {tts_synthesis_seconds:.3f}s，"
         f"TTS 播放 {tts_playback_seconds:.3f}s，"
         f"总计 {total_seconds:.3f}s"
     )
+
+
+def _pipeline_stage_timings(
+    pipeline: VoicePipeline,
+    *,
+    fallback_total_seconds: float,
+) -> tuple[float, float]:
+    """Read pipeline timings without breaking lightweight external adapters."""
+    timing = getattr(pipeline, "last_timing", None)
+    capture_seconds = getattr(timing, "capture_seconds", None)
+    recognition_seconds = getattr(timing, "recognition_seconds", None)
+    if isinstance(capture_seconds, (int, float)) and isinstance(
+        recognition_seconds, (int, float)
+    ):
+        return max(0.0, float(capture_seconds)), max(0.0, float(recognition_seconds))
+
+    # Older test doubles and third-party adapters only expose a combined call.
+    # Preserve a truthful total without inventing a recognition split for them.
+    return max(0.0, fallback_total_seconds), 0.0
 
 
 async def _assistant_turn(
@@ -516,7 +605,7 @@ async def _assistant_turn(
     errors are turned into a printed line.
     """
     turn_started = time.perf_counter()
-    await _announce_recording_start()
+    await _announce_recording_start(settings)
     capture_started = time.perf_counter()
 
     try:
@@ -540,8 +629,11 @@ async def _assistant_turn(
 
     _print_saved_recording_path(pipeline)
     capture_elapsed = time.perf_counter() - capture_started
+    capture_seconds, recognition_seconds = _pipeline_stage_timings(
+        pipeline, fallback_total_seconds=capture_elapsed
+    )
     print(f"识别结果：{result.text}")
-    normalized = _normalize_transcript(result.text)
+    normalized = _correct_voice_transcript(_normalize_transcript(result.text))
     if not normalized:
         print("没有识别到有效文字。")
         return
@@ -552,7 +644,8 @@ async def _assistant_turn(
         user_id,
         session_id,
         normalized,
-        capture_asr_seconds=capture_elapsed,
+        capture_seconds=capture_seconds,
+        recognition_seconds=recognition_seconds,
         turn_started=turn_started,
         tts_synthesizer=tts_synthesizer,
         audio_player=audio_player,
@@ -590,7 +683,8 @@ async def _assistant_text_turn(
         user_id,
         session_id,
         text,
-        capture_asr_seconds=0.0,
+        capture_seconds=0.0,
+        recognition_seconds=0.0,
         turn_started=turn_started,
         tts_synthesizer=tts_synthesizer,
         audio_player=audio_player,
@@ -604,7 +698,8 @@ async def _handle_assistant_text(
     session_id: str,
     text: str,
     *,
-    capture_asr_seconds: float,
+    capture_seconds: float,
+    recognition_seconds: float,
     turn_started: float,
     tts_synthesizer: Any,
     audio_player: Any,
@@ -631,7 +726,8 @@ async def _handle_assistant_text(
         # TTS / playback failure take the loop down.
         if not (response.reply or "").strip():
             _print_turn_timing(
-                capture_asr_seconds=capture_asr_seconds,
+                capture_seconds=capture_seconds,
+                recognition_seconds=recognition_seconds,
                 orchestrator_seconds=orchestrator_elapsed,
                 tts_synthesis_seconds=0.0,
                 tts_playback_seconds=0.0,
@@ -647,7 +743,8 @@ async def _handle_assistant_text(
             logger.debug("speech-only TTS text: %r", speech_text)
         if not speech_text:
             _print_turn_timing(
-                capture_asr_seconds=capture_asr_seconds,
+                capture_seconds=capture_seconds,
+                recognition_seconds=recognition_seconds,
                 orchestrator_seconds=orchestrator_elapsed,
                 tts_synthesis_seconds=0.0,
                 tts_playback_seconds=0.0,
@@ -664,7 +761,8 @@ async def _handle_assistant_text(
             audio_player=audio_player,
         )
         _print_turn_timing(
-            capture_asr_seconds=capture_asr_seconds,
+            capture_seconds=capture_seconds,
+            recognition_seconds=recognition_seconds,
             orchestrator_seconds=orchestrator_elapsed,
             tts_synthesis_seconds=tts_synthesis_elapsed,
             tts_playback_seconds=tts_playback_elapsed,
@@ -717,7 +815,7 @@ async def _speak_reply(
     tts_synthesizer: Any,
     audio_player: Any,
 ) -> tuple[float, float]:
-    """Synthesise ``response_reply`` to a temporary wav and play it.
+    """Speak a reply and restore music even when the TTS provider fails.
 
     Volume ducking is applied around the playback window: the music
     background volume is dropped to ``settings.voice_ducking_volume``
@@ -727,7 +825,7 @@ async def _speak_reply(
     leave the user with a permanently low volume.
 
     Bluetooth headsets (eg AirPods) need a brief pause after
-    ``play_wav`` returns so their internal sample-rate / routing
+    voice playback returns so their internal sample-rate / routing
     state can settle before MPV resumes at the previous level. The
     pause is also taken in the ``finally`` block (before
     ``set_volume``) so it always executes.
@@ -740,46 +838,53 @@ async def _speak_reply(
     original_volume: int | None = None
     ducked = False
 
+    async def _duck_before_audio() -> None:
+        nonlocal original_volume, ducked
+        snapshot = None
+        try:
+            snapshot = await music.snapshot_dto(session_id)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("ducking snapshot failed: %s", exc)
+        if snapshot is None or snapshot.status != "playing":
+            return
+        original_volume = snapshot.volume
+        target = min(snapshot.volume, settings.voice_ducking_volume)
+        if target < snapshot.volume:
+            try:
+                await music.set_volume(session_id, target)
+                ducked = True
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("ducking set_volume failed: %s", exc)
+
     try:
-        with tempfile.TemporaryDirectory(prefix="ma-tts-") as tmp:
-            tts_wav = Path(tmp) / "reply.wav"
-            synthesis_started = time.perf_counter()
-            try:
-                tts_synthesizer.synthesize(response_reply, tts_wav)
-            except VoiceTTSFailure as exc:
-                print(f"TTS 合成失败：{exc}")
-                return synthesis_elapsed, playback_elapsed
-            except Exception as exc:  # noqa: BLE001
-                print(f"TTS 合成异常：{exc}")
-                return synthesis_elapsed, playback_elapsed
-            synthesis_elapsed = time.perf_counter() - synthesis_started
-
-            # Duck immediately before the WAV is handed to the audio device,
-            # not before CPU-bound TTS inference. This removes player/socket
-            # work from the critical path to synthesis and avoids lowering
-            # background music while no voice audio is audible yet.
-            snapshot = None
-            try:
-                snapshot = await music.snapshot_dto(session_id)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("ducking snapshot failed: %s", exc)
-            if snapshot is not None and snapshot.status == "playing":
-                original_volume = snapshot.volume
-                target = min(snapshot.volume, settings.voice_ducking_volume)
-                if target < snapshot.volume:
-                    try:
-                        await music.set_volume(session_id, target)
-                        ducked = True
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("ducking set_volume failed: %s", exc)
-
-            playback_started = time.perf_counter()
-            try:
-                audio_player.play_wav(tts_wav)
-            except Exception as exc:  # noqa: BLE001
-                print(f"播放 TTS 失败：{exc}")
-                return synthesis_elapsed, playback_elapsed
-            playback_elapsed = time.perf_counter() - playback_started
+        synthesis_started = time.perf_counter()
+        try:
+            chunks = iter(tts_synthesizer.stream_pcm(response_reply))
+            # Do not lower music while MiniMax is only connecting. The first
+            # valid PCM chunk proves there is speech to play.
+            first_chunk = next(chunks)
+        except StopIteration:
+            print("TTS 合成失败：MiniMax TTS 未返回可播放音频")
+            return synthesis_elapsed, playback_elapsed
+        except VoiceTTSFailure as exc:
+            print(f"TTS 合成失败：{exc}")
+            return synthesis_elapsed, playback_elapsed
+        except Exception as exc:  # noqa: BLE001
+            print(f"TTS 合成异常：{exc}")
+            return synthesis_elapsed, playback_elapsed
+        synthesis_elapsed = time.perf_counter() - synthesis_started
+        await _duck_before_audio()
+        playback_started = time.perf_counter()
+        try:
+            audio_player.play_pcm_stream(
+                chain((first_chunk,), chunks),
+                sample_rate=tts_synthesizer.sample_rate,
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"播放 TTS 失败：{exc}")
+            return synthesis_elapsed, playback_elapsed
+        playback_elapsed = time.perf_counter() - playback_started
+        return synthesis_elapsed, playback_elapsed
     finally:
         # 1. Give Bluetooth audio devices a moment to reset their
         # internal sample-rate / routing state before we restore

@@ -30,6 +30,9 @@ class Intent(BaseModel):
     query: str | None = None
     index: int | None = None
     volume: int | None = Field(default=None, ge=0, le=100)
+    # Relative volume commands are resolved against the session's real
+    # playback state by the orchestrator (for example “声音小一点”).
+    volume_delta: int | None = None
     preference_kind: str | None = None
     preference_value: str | None = None
     preference_sentiment: str | None = None

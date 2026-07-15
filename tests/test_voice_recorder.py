@@ -150,8 +150,93 @@ async def test_endpoint_capture_starts_on_speech_and_stops_after_silence(
     assert buffer.samples.shape == (frames * 5,)
     assert buffer.samples[:frames].mean() == pytest.approx(0.0)
     assert buffer.samples[frames : frames * 2].mean() == pytest.approx(0.05)
+
+
+@pytest.mark.asyncio
+async def test_endpoint_capture_requires_continuous_speech_before_starting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One noisy 50 ms block must not open a full utterance capture."""
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1_200
+    stream = _FakeInputStream(
+        [
+            np.zeros((frames, 1), dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),  # transient noise
+            np.zeros((frames, 1), dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+        ]
+    )
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+
+    recorder = SoundDeviceRecorder(sample_rate=24_000, channels=1)
+    buffer = await recorder.record_until_silence(
+        max_duration_seconds=2.0,
+        start_timeout_seconds=1.0,
+        silence_seconds=0.1,
+        min_speech_seconds=0.1,
+        start_speech_seconds=0.15,
+        energy_threshold=0.01,
+        chunk_ms=50,
+        preroll_ms=150,
+    )
+
+    # The returned utterance contains only the 150 ms pre-roll immediately
+    # before the real contiguous speech, then real speech and tail silence.
+    assert buffer.samples.shape == (frames * 7,)
+    assert np.all(buffer.samples[: frames * 2] == 0)
+    assert np.all(buffer.samples[frames * 2 : frames * 5] == 0.06)
     assert buffer.samples[-frames:].mean() == pytest.approx(0.0)
     fake_sd.InputStream.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_endpoint_capture_ignores_isolated_tail_noise(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One noisy block after speech must not extend capture to the safety cap."""
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1_200
+    stream = _FakeInputStream(
+        [
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.full((frames, 1), 0.03, dtype=np.float32),  # click / room spike
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+        ]
+    )
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+
+    recorder = SoundDeviceRecorder(sample_rate=24_000, channels=1)
+    buffer = await recorder.record_until_silence(
+        max_duration_seconds=2.0,
+        start_timeout_seconds=1.0,
+        silence_seconds=0.3,
+        min_speech_seconds=0.1,
+        start_speech_seconds=0.1,
+        energy_threshold=0.01,
+        chunk_ms=50,
+        preroll_ms=0,
+    )
+
+    # 0.10 s speech + 0.10 s silence + one isolated noisy block + 0.20 s
+    # silence. The spike must not reset the silence timer, so capture ends
+    # after seven blocks rather than running to the 2-second maximum.
+    assert buffer.samples.shape == (frames * 9,)
 
 
 @pytest.mark.asyncio

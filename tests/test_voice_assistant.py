@@ -42,33 +42,29 @@ def _run_main_in_isolated_loop(main_fn: Callable[..., int], argv) -> int:
 
 
 class _FakeTTS:
-    """Fake TTS synthesizer that writes a dummy wav and returns 0.001s."""
+    """Fake streaming TTS synthesizer that yields short PCM chunks."""
+
+    is_streaming = True
+    sample_rate = 32000
 
     def __init__(self) -> None:
         self.calls: list[str] = []
 
-    def synthesize(self, text: str, output_path) -> float:
+    def stream_pcm(self, text: str):
         self.calls.append(text)
-        import struct
-        import wave
-        path = Path(output_path)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with wave.open(str(path), "wb") as f:
-            f.setnchannels(1)
-            f.setsampwidth(2)
-            f.setframerate(24000)
-            f.writeframes(struct.pack("<100h", *([0] * 100)))
-        return 0.001
+        yield b"\x00\x00"
+        yield b"\x01\x00"
 
 
 class _FakeAudioPlayer:
-    """Fake audio player that records play_wav calls."""
+    """Fake audio player that consumes PCM streams."""
 
     def __init__(self) -> None:
         self.played: list[Path] = []
 
-    def play_wav(self, path) -> None:
-        self.played.append(Path(path))
+    def play_pcm_stream(self, chunks, *, sample_rate: int) -> None:
+        self.played.append(Path(f"pcm-{sample_rate}"))
+        list(chunks)
 
 
 class _FakeRuntime:
@@ -116,9 +112,8 @@ class _FakeRuntime:
             return_value=MagicMock(status="idle", volume=60)
         )
         self.music_service.set_volume = AsyncMock()
-        # Injected TTS + audio player so _run_assistant does not try
-        # to construct the real Qwen3TTSSynthesizer (which would
-        # download a model).
+        # Injected TTS + audio player so _run_assistant does not make
+        # a real MiniMax request.
         self.tts_synthesizer = _FakeTTS()
         self.audio_player = _FakeAudioPlayer()
 
@@ -184,6 +179,14 @@ def test_normalize_transcript_empty_input() -> None:
     assert vc._normalize_transcript("") == ""
     assert vc._normalize_transcript("   ") == ""
     assert vc._normalize_transcript("。！？。") == ""
+
+
+def test_correct_voice_transcript_only_changes_confirmed_homophone() -> None:
+    assert vc._correct_voice_transcript("给我介绍个诚实") == "给我介绍个城市"
+    assert vc._correct_voice_transcript("给我介绍个城市") == "给我介绍个城市"
+    # Emoji and unrelated ASR output must remain literal until a separately
+    # confirmed correction rule exists.
+    assert vc._correct_voice_transcript("我介绍一下人工智能。😔") == "我介绍一下人工智能。😔"
 
 
 # ---------------------------------------------------------------- argparse / modes
@@ -277,6 +280,64 @@ def test_assistant_builds_voice_pipeline_once(
     assert len(build_calls) == 1
 
 
+@pytest.mark.asyncio
+async def test_assistant_warms_pipeline_before_reading_input(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app import voice_cli as vc_mod
+
+    events: list[str] = []
+    pipeline = _build_pipeline_with("好的")
+
+    async def _warm_up() -> None:
+        events.append("warm_up")
+
+    pipeline.warm_up = _warm_up  # type: ignore[attr-defined]
+
+    async def _reader() -> str:
+        events.append("read")
+        return "/quit"
+
+    monkeypatch.setattr(vc_mod, "_build_pipeline", lambda settings: pipeline)
+    monkeypatch.setattr(
+        vc_mod, "build_application_runtime", AsyncMock(return_value=_FakeRuntime())
+    )
+
+    rc = await vc_mod._run_assistant(
+        vc_mod.get_settings(), "u1", "s1", input_reader=_reader
+    )
+
+    assert rc == vc_mod.EXIT_OK
+    assert events == ["warm_up", "read"]
+
+
+@pytest.mark.asyncio
+async def test_assistant_warm_up_failure_aborts_before_runtime_or_input(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app import voice_cli as vc_mod
+
+    pipeline = _build_pipeline_with("好的")
+
+    async def _warm_up() -> None:
+        raise RuntimeError("模型不可用")
+
+    pipeline.warm_up = _warm_up  # type: ignore[attr-defined]
+    runtime_builder = AsyncMock()
+    reader = AsyncMock(return_value="/quit")
+    monkeypatch.setattr(vc_mod, "_build_pipeline", lambda settings: pipeline)
+    monkeypatch.setattr(vc_mod, "build_application_runtime", runtime_builder)
+
+    rc = await vc_mod._run_assistant(
+        vc_mod.get_settings(), "u1", "s1", input_reader=reader
+    )
+
+    assert rc == vc_mod.EXIT_STARTUP_ERROR
+    assert runtime_builder.await_count == 0
+    assert reader.await_count == 0
+    assert "语音助手启动失败：模型不可用" in capsys.readouterr().out
+
+
 def test_assistant_builds_application_runtime_once(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -334,7 +395,7 @@ def test_assistant_typed_text_uses_shared_orchestrator_without_recording(
     assert runtime.tts_synthesizer.calls == ["好的，了解到你喜欢周杰伦。"]
     out = capsys.readouterr().out
     assert "助手> 好的，了解到你喜欢周杰伦。" in out
-    assert "采集/识别 0.000s" in out
+    assert "采集 0.000s，识别 0.000s" in out
 
 
 def test_assistant_voice_and_typed_text_share_the_same_session(
@@ -396,7 +457,8 @@ def test_assistant_passes_normalized_transcript_to_orchestrator(
     captured = capsys.readouterr()
     assert "识别结果：播放周杰伦的晴天。" in captured.out
     assert "助手> 好的，了解到你喜欢周杰伦。" in captured.out
-    assert "本轮耗时：采集/识别" in captured.out
+    assert "本轮耗时：采集 " in captured.out
+    assert "识别 " in captured.out
     assert "TTS 合成" in captured.out
     assert "TTS 播放" in captured.out
     assert "总计" in captured.out
