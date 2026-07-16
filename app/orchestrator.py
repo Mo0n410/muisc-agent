@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import logging
 import re
+from contextvars import ContextVar
+from dataclasses import dataclass
 
 from app.intent_router import IntentRouter
-from app.llm.base import ChatLLM, LLMError
+from app.llm.base import ChatLLM, LLMError, MusicToolCall
 from app.music.service import MusicService
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.playback_history_repository import PlaybackHistoryRepository
@@ -14,11 +16,14 @@ from app.schemas import (
     ChatResponse,
     Intent,
     IntentType,
+    MusicRequestKind,
     PlaybackStateDTO,
     TrackDTO,
 )
 
 logger = logging.getLogger(__name__)
+
+_TURN_LLM_CALLS: ContextVar[int] = ContextVar("turn_llm_calls", default=0)
 
 _SESSION_SUMMARY_MAX_CHARS = 1200
 
@@ -67,6 +72,13 @@ _GENERIC_PLAY_CONDITION_RE = re.compile(
 )
 
 
+def _record_llm_invocation(mode: str) -> None:
+    """Record a model request in the current async conversation turn."""
+    count = _TURN_LLM_CALLS.get() + 1
+    _TURN_LLM_CALLS.set(count)
+    logger.info("LLM invoked: mode=%s call=%d", mode, count)
+
+
 # Anchored at the start of the reply (optionally after a short ack
 # "好，"/"好的，"/"没问题，"/"好："/"好的："/"没问题："). "正在播放" /
 # "现在播放" require an immediate song token (《…》 or ":" / "：" +
@@ -91,6 +103,23 @@ def _guard_non_action_chat_reply(reply: str) -> str:
     if reply and _CHAT_ACTION_CLAIM_RE.match(reply):
         return _CHAT_SAFE_REPLY
     return reply
+
+
+@dataclass(frozen=True)
+class ActiveMusicScope:
+    """Last successfully executed content request for one session."""
+
+    kind: str
+    artist: str | None = None
+    category: str | None = None
+
+    def as_model_context(self) -> dict[str, str]:
+        context = {"kind": self.kind}
+        if self.artist:
+            context["artist"] = self.artist
+        if self.category:
+            context["category"] = self.category
+        return context
 
 
 class Orchestrator:
@@ -131,6 +160,10 @@ class Orchestrator:
         # after A → B, “播放刚才那首” means A, not a duplicate playback of
         # the currently playing B.
         self._played_tracks_by_session: dict[str, list[TrackDTO]] = {}
+        # Keep the semantic source of a real successful play separately from
+        # track metadata. A collaboration track must not make every listed
+        # performer an implicit scope for a later "换首别的".
+        self._active_music_scope_by_session: dict[str, ActiveMusicScope] = {}
 
     async def handle(
         self,
@@ -141,6 +174,7 @@ class Orchestrator:
         clean_text = (text or "").strip()
         if not clean_text:
             raise ValueError("text must not be empty")
+        _TURN_LLM_CALLS.set(0)
 
         # 1) Read prior history BEFORE we save the current user message.
         history = self._conversations.recent_messages(
@@ -162,6 +196,7 @@ class Orchestrator:
         is_random_play = self._is_random_play_request(clean_text)
         generic_play_condition = self._generic_play_condition(clean_text)
         is_change_track = self._is_change_track_request(clean_text)
+        is_reference_play = self._is_reference_play_request(clean_text)
         is_exclude_current_artist = self._is_exclude_current_artist_request(clean_text)
         selection_index = self._recommendation_selection_index(clean_text)
         has_pending_selection = (
@@ -200,21 +235,17 @@ class Orchestrator:
             reply, tracks, playback = await self._handle_random_play(
                 user_id, session_id, clean_text
             )
-        elif generic_play_condition is not None:
-            intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
-            reply, tracks, playback = await self._handle_change_track(
-                user_id, session_id, clean_text, history
-            )
         elif is_exclude_current_artist:
             intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
             reply, tracks, playback = await self._handle_exclude_current_artist(
                 user_id, session_id, clean_text, history
             )
         elif is_change_track:
-            intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
-            reply, tracks, playback = await self._handle_change_track(
+            reply, tracks, playback, tool_intent = await self._handle_music_tool_request(
                 user_id, session_id, clean_text, history
             )
+            if tool_intent is not None:
+                intent = Intent(type=tool_intent, raw_text=clean_text)
         elif is_confirmation:
             pending = self._pending_recommendations.get(session_id)
             if pending and len(pending) == 1:
@@ -262,6 +293,14 @@ class Orchestrator:
             )
         elif intent.type == IntentType.SEARCH_MUSIC:
             reply, tracks, playback = await self._handle_search(session_id, intent)
+        elif intent.type == IntentType.PLAY and self._requires_model_music_resolution(
+            intent, clean_text, is_reference_play
+        ):
+            reply, tracks, playback, tool_intent = await self._handle_music_tool_request(
+                user_id, session_id, clean_text, history
+            )
+            if tool_intent is not None:
+                intent = Intent(type=tool_intent, raw_text=clean_text)
         elif intent.type == IntentType.PLAY:
             reply, tracks, playback = await self._handle_play(user_id, session_id, intent)
         elif intent.type == IntentType.PAUSE:
@@ -306,13 +345,19 @@ class Orchestrator:
                     value=intent.preference_value,
                     sentiment=intent.preference_sentiment,
                 )
+            if self._needs_model_music_tools(clean_text):
+                reply, tracks, playback, tool_intent = await self._handle_music_tool_request(
+                    user_id, session_id, clean_text, history
+                )
+                if tool_intent is not None:
+                    intent = Intent(type=tool_intent, raw_text=clean_text)
             # A model can mention a song while answering an explanation or a
             # general-knowledge question.  Only an *explicit music
             # recommendation request* may turn that text into local,
             # selectable recommendation state.  Otherwise a preceding music
             # turn could make “介绍这位歌手” or “介绍个城市” unexpectedly
             # become a recommendation and arm a later “需要” for playback.
-            if self._requests_music_recommendation(clean_text):
+            elif self._requests_music_recommendation(clean_text):
                 # A fresh generic recommendation should not keep presenting
                 # the same song in one session merely because the model
                 # repeats it. Keep explicit song requests outside this path
@@ -380,6 +425,14 @@ class Orchestrator:
         # explicit preferences or claim that a music action occurred.
         self._conversations.add_message(session_id, user_id, "assistant", reply)
         self._refresh_session_summary(user_id, session_id)
+
+        llm_calls = _TURN_LLM_CALLS.get()
+        logger.info(
+            "Turn completed: intent=%s llm_invoked=%s llm_calls=%d",
+            intent.type,
+            llm_calls > 0,
+            llm_calls,
+        )
 
         return ChatResponse(
             session_id=session_id,
@@ -472,7 +525,13 @@ class Orchestrator:
         return None
 
     @staticmethod
-    def _is_change_track_request(text: str) -> bool:
+    def _normalized_change_text(text: str) -> str:
+        """Normalise command-tail punctuation and ASR-inserted emoji only."""
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        return re.sub(r"[^\w]+$", "", normalized)
+
+    @classmethod
+    def _is_change_track_request(cls, text: str) -> bool:
         """Recognise a contextual request to replace the current song.
 
         The request can carry a natural-language condition (for example,
@@ -480,10 +539,83 @@ class Orchestrator:
         那首的”). It is still dispatched locally: the LLM may suggest a
         candidate, but ``MusicService`` resolves and starts the actual track.
         """
-        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        normalized = cls._normalized_change_text(text)
         if normalized.startswith(("换一首", "换首歌", "换首", "换个歌", "换歌")):
             return True
-        return bool(re.fullmatch(r"来一首类似刚才那首(?:的(?:歌)?)?", normalized))
+        return bool(
+            re.fullmatch(
+                r"(?:来一首类似刚才那首(?:的(?:歌)?)?|再来一首(?:别的|另一首)?|再换一首(?:别的|另一首)?|另一首)",
+                normalized,
+            )
+        )
+
+    @classmethod
+    def _is_scope_inheriting_change_request(cls, text: str) -> bool:
+        """Whether a change request adds no new song or scene constraint."""
+        normalized = cls._normalized_change_text(text)
+        if not cls._is_change_track_request(normalized):
+            return False
+        return bool(
+            re.fullmatch(
+                r"(?:换一首|换首歌?|换个歌|换歌|再来一首|再换一首|另一首)(?:别的|另一首)?",
+                normalized,
+            )
+        )
+
+    @staticmethod
+    def _needs_model_music_tools(text: str) -> bool:
+        """Route open-ended music control language to constrained tools.
+
+        The local router remains authoritative for unambiguous short commands.
+        This deliberately catches semantic modifiers rather than maintaining a
+        giant keyword list for phrases such as "类似刚才但更轻快".
+        """
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        has_control = bool(
+            re.search(
+                r"推荐|安利|有什么好听|来点|放点|播点|播放|放|来|调|声音|音量|听",
+                normalized,
+            )
+        )
+        has_semantics = bool(
+            re.search(
+                r"类似|慢(?:节奏)?|快节奏|轻快|欢快|舒缓|安静|治愈|伤感|"
+                r"刚好|听见|氛围|感觉|节奏|心情|适合",
+                normalized,
+            )
+        )
+        return has_control and has_semantics
+
+    @classmethod
+    def _requires_model_music_resolution(
+        cls, intent: Intent, text: str, is_reference_play: bool
+    ) -> bool:
+        """Keep deterministic controls local; resolve music content via tools."""
+        return bool(intent.query) or is_reference_play or cls._needs_model_music_tools(text)
+
+    @staticmethod
+    def _is_reference_play_request(text: str) -> bool:
+        """Whether a play command contains an unresolved person reference."""
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        return bool(
+            re.match(
+                r"^(?:播放|给我放|帮我放|放(?:一|1)?首?)(?:他|她|它)(?:的)?[^的\s]+$",
+                normalized,
+            )
+        )
+
+    @staticmethod
+    def _is_catalog_semantic_request(text: str) -> bool:
+        """Does this request need catalog-grounded semantic recommendation?"""
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        return bool(
+            re.search(
+                r"类似|慢(?:节奏)?|快节奏|轻快|欢快|舒缓|安静|治愈|伤感|"
+                r"适合|氛围|感觉|节奏|心情",
+                normalized,
+            )
+            and re.search(r"推荐|安利|有什么好听|播放|放|来|听", normalized)
+        )
 
     @staticmethod
     def _is_random_play_request(text: str) -> bool:
@@ -909,11 +1041,21 @@ class Orchestrator:
         self, user_id: str, session_id: str, pending: TrackDTO
     ) -> tuple[str, list, PlaybackStateDTO]:
         result = await self._music.play_recommendation(session_id, pending)
-        self._record_playback(user_id=user_id, session_id=session_id, result=result)
+        self._record_playback(
+            user_id=user_id,
+            session_id=session_id,
+            result=result,
+            scope=ActiveMusicScope(kind="generic"),
+        )
         return result.reply, [], result.playback
 
     async def _play_recommendation_immediately(
-        self, user_id: str, session_id: str, track: TrackDTO
+        self,
+        user_id: str,
+        session_id: str,
+        track: TrackDTO,
+        *,
+        scope: ActiveMusicScope | None = None,
     ) -> tuple[str, list[TrackDTO], PlaybackStateDTO]:
         """Start a single verified recommendation without a confirmation turn.
 
@@ -925,7 +1067,12 @@ class Orchestrator:
         self._pending_recommendations.pop(session_id, None)
         self._recent_recommendations[session_id] = [track]
         result = await self._music.play_recommendation(session_id, track)
-        self._record_playback(user_id=user_id, session_id=session_id, result=result)
+        self._record_playback(
+            user_id=user_id,
+            session_id=session_id,
+            result=result,
+            scope=scope or ActiveMusicScope(kind="generic"),
+        )
 
         current = result.playback.current_track
         if result.playback.status == "playing" and current is not None:
@@ -1059,7 +1206,12 @@ class Orchestrator:
         return reply, [], await self._music.snapshot_dto(session_id)
 
     def _record_playback(
-        self, *, user_id: str | None, session_id: str, result
+        self,
+        *,
+        user_id: str | None,
+        session_id: str,
+        result,
+        scope: ActiveMusicScope | None = None,
     ) -> None:
         if result.played_track is None:
             return
@@ -1069,6 +1221,8 @@ class Orchestrator:
         # process cannot grow without limit while preserving enough turns for
         # natural “刚才那首” references.
         del played_tracks[:-20]
+        if scope is not None:
+            self._active_music_scope_by_session[session_id] = scope
         if self._history is not None and user_id:
             self._history.add(user_id, session_id, result.played_track)
 
@@ -1220,6 +1374,564 @@ class Orchestrator:
             return history
         return [{"role": "user", "content": f"[本地会话摘要]\n{summary}"}, *history]
 
+    def _tool_playback_context(
+        self, session_id: str, playback: PlaybackStateDTO
+    ) -> dict[str, object]:
+        """Return the minimum read-only player context needed by the model."""
+        current = playback.current_track
+        active_scope = self._active_music_scope_by_session.get(session_id)
+        return {
+            "status": playback.status,
+            "volume": playback.volume,
+            "current_track": (
+                {"name": current.name, "artists": list(current.artists)}
+                if current is not None
+                else None
+            ),
+            "active_request_scope": (
+                active_scope.as_model_context() if active_scope is not None else None
+            ),
+        }
+
+    async def _handle_music_tool_request(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        history: list[dict[str, str]],
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        """Interpret an open-ended music request without giving the model I/O."""
+        playback = await self._music.snapshot_dto(session_id)
+        preferences = self._preferences.list_for_user(user_id, limit=self._max_preferences)
+        llm_history = self._history_with_session_summary(user_id, session_id, history)
+        try:
+            _record_llm_invocation("music_tool")
+            response = await self._llm.music_tool_call(
+                user_text=text,
+                history=llm_history,
+                preferences=preferences,
+                playback=self._tool_playback_context(session_id, playback),
+            )
+        except LLMError as exc:
+            logger.warning("LLM music tool call failed: %s", exc)
+            return (
+                "音乐理解服务暂时不可用，请换一种说法或使用“暂停”“下一首”等命令。",
+                [],
+                playback,
+                None,
+            )
+
+        if response.tool_call is None:
+            reply = response.text or "我没有理解成音乐控制请求。"
+            return _guard_non_action_chat_reply(reply), [], playback, None
+        return await self._execute_music_tool_call(
+            user_id,
+            session_id,
+            text,
+            llm_history,
+            preferences,
+            response.tool_call,
+        )
+
+    async def _execute_music_tool_call(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        history: list[dict[str, str]],
+        preferences: list[dict[str, str]],
+        call: MusicToolCall,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        """Validate the small tool allowlist and delegate real work locally."""
+        name = call.name.strip()
+        arguments = call.arguments
+        is_semantic = self._is_catalog_semantic_request(text)
+        is_reference = self._is_reference_play_request(text)
+        active_scope = self._active_music_scope_by_session.get(session_id)
+        inherits_scope = self._is_scope_inheriting_change_request(text)
+        if (
+            inherits_scope
+            and active_scope is not None
+            and active_scope.kind in {"artist", "artist_title"}
+        ):
+            requested_artist = arguments.get("artist")
+            if (
+                name != "play_artist"
+                or not isinstance(requested_artist, str)
+                or requested_artist.strip().casefold()
+                != (active_scope.artist or "").strip().casefold()
+                or arguments.get("exclude_current") is not True
+            ):
+                logger.warning("Rejected music tool call outside active artist scope")
+                return await self._invalid_music_tool(session_id)
+            logger.info(
+                "Music scope inherited: kind=%s artist=%s exclude_current=true",
+                active_scope.kind,
+                active_scope.artist,
+            )
+        if name == "search_catalog" and is_reference:
+            return await self._execute_catalog_retrieval_tool_call(
+                user_id, session_id, text, history, preferences, call, source="search"
+            )
+        if name == "browse_catalog" and (
+            is_semantic or self._is_change_track_request(text)
+        ):
+            return await self._execute_catalog_retrieval_tool_call(
+                user_id, session_id, text, history, preferences, call, source="browse"
+            )
+
+        if name == "play_artist":
+            artist = arguments.get("artist")
+            exclude_current = arguments.get("exclude_current", False)
+            if (
+                not isinstance(artist, str)
+                or not artist.strip()
+                or not isinstance(exclude_current, bool)
+            ):
+                return await self._invalid_music_tool(session_id)
+            result = await self._music.play(
+                session_id,
+                query=artist.strip(),
+                request_kind=MusicRequestKind.ARTIST_PLAY,
+                exclude_current=exclude_current,
+                excluded_track_ids=(
+                    {
+                        track.id
+                        for track in self._played_tracks_by_session.get(session_id, [])
+                        if track.id
+                    }
+                    if exclude_current
+                    else None
+                ),
+            )
+            self._record_playback(
+                user_id=user_id,
+                session_id=session_id,
+                result=result,
+                scope=ActiveMusicScope(kind="artist", artist=artist.strip()),
+            )
+            return result.reply, result.tracks, result.playback, IntentType.PLAY
+
+        if name in {"play_song", "recommend_and_play"} and (
+            self._is_reference_play_request(text)
+            or self._is_catalog_semantic_request(text)
+        ):
+            # Complex recommendations and person references must be grounded
+            # in the current local catalog result set. Do not let the model
+            # skip that boundary by inventing a title or a query.
+            return await self._invalid_music_tool(session_id)
+
+        if name == "control_playback":
+            action = arguments.get("action")
+            actions = {
+                "pause": (self._music.pause, IntentType.PAUSE),
+                "resume": (self._music.resume, IntentType.RESUME),
+                "next": (self._music.next, IntentType.NEXT),
+                "previous": (self._music.previous, IntentType.PREVIOUS),
+                "now_playing": (self._music.now_playing, IntentType.NOW_PLAYING),
+                "show_queue": (self._music.show_queue, IntentType.SHOW_QUEUE),
+            }
+            entry = actions.get(action)
+            if entry is None:
+                return await self._invalid_music_tool(session_id)
+            handler, intent = entry
+            result = await handler(session_id)
+            if result.played_track is not None:
+                self._record_playback(user_id=user_id, session_id=session_id, result=result)
+            return result.reply, result.tracks, result.playback, intent
+
+        if name == "adjust_volume":
+            direction = arguments.get("direction")
+            if direction not in {"down", "up"}:
+                return await self._invalid_music_tool(session_id)
+            playback = await self._music.snapshot_dto(session_id)
+            delta = -15 if direction == "down" else 15
+            result = await self._music.set_volume(session_id, playback.volume + delta)
+            return result.reply, result.tracks, result.playback, IntentType.SET_VOLUME
+
+        if name == "play_song":
+            query = arguments.get("query")
+            artist = arguments.get("artist")
+            track_name = arguments.get("track_name")
+            if not isinstance(query, str) or not query.strip():
+                return await self._invalid_music_tool(session_id)
+            if not all(
+                value is None or isinstance(value, str) for value in (artist, track_name)
+            ):
+                return await self._invalid_music_tool(session_id)
+            if not isinstance(track_name, str) or not track_name.strip():
+                return await self._invalid_music_tool(session_id)
+            request_kind = (
+                MusicRequestKind.ARTIST_TITLE_PLAY
+                if isinstance(artist, str) and artist.strip()
+                else MusicRequestKind.TITLE_PLAY
+            )
+            result = await self._music.play(
+                session_id,
+                query=query.strip(),
+                artist=artist.strip() if isinstance(artist, str) else None,
+                track_name=track_name.strip(),
+                request_kind=request_kind,
+            )
+            self._record_playback(
+                user_id=user_id,
+                session_id=session_id,
+                result=result,
+                scope=(
+                    ActiveMusicScope(kind="artist_title", artist=artist.strip())
+                    if isinstance(artist, str) and artist.strip()
+                    else ActiveMusicScope(kind="generic")
+                ),
+            )
+            return result.reply, result.tracks, result.playback, IntentType.PLAY
+
+        if name == "recommend_and_play":
+            return await self._execute_recommendation_tool_call(
+                user_id, session_id, text, history, preferences, call
+            )
+
+        return await self._invalid_music_tool(session_id)
+
+    async def _execute_catalog_retrieval_tool_call(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        history: list[dict[str, str]],
+        preferences: list[dict[str, str]],
+        call: MusicToolCall,
+        *,
+        source: str,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        """Run at most two local catalog lookups before a grounded selection."""
+        value = self._tool_catalog_value(call.arguments, source)
+        if value is None:
+            return await self._invalid_music_tool(session_id)
+
+        catalog: dict[str, TrackDTO] = {}
+        await self._append_catalog_retrieval(catalog, source, value)
+        scope = (
+            ActiveMusicScope(kind="scene", category=value)
+            if source == "browse"
+            else ActiveMusicScope(kind="generic")
+        )
+        return await self._continue_catalog_tool_loop(
+            user_id,
+            session_id,
+            text,
+            history,
+            preferences,
+            catalog,
+            retrieval_count=1,
+            source=source,
+            scope=scope,
+        )
+
+    async def _continue_catalog_tool_loop(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        history: list[dict[str, str]],
+        preferences: list[dict[str, str]],
+        catalog: dict[str, TrackDTO],
+        *,
+        retrieval_count: int,
+        source: str,
+        scope: ActiveMusicScope,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        """Give the model catalog metadata, then accept only catalog refs."""
+        while True:
+            playback = await self._music.snapshot_dto(session_id)
+            catalog_context = self._catalog_context(catalog)
+            continuation = (
+                f"{text}\n\n本地曲库候选（仅可使用其中 ref，不含播放 URL）：\n"
+                f"{catalog_context}\n"
+                "语义推荐请选择 3～5 个 ref 调用 select_catalog_tracks；"
+                "换歌或场景请求也请选择 3～5 个 ref；“他的/她的某首歌”必须调用 "
+                "play_catalog_track，并填入精确歌手和歌名。"
+            )
+            try:
+                _record_llm_invocation("catalog_selection")
+                response = await self._llm.music_tool_call(
+                    user_text=continuation,
+                    history=history,
+                    preferences=preferences,
+                    playback=self._tool_playback_context(session_id, playback),
+                )
+            except LLMError as exc:
+                logger.warning("LLM catalog selection failed: %s", exc)
+                return (
+                    "音乐理解服务暂时不可用，请换一种说法。",
+                    [],
+                    playback,
+                    None,
+                )
+
+            next_call = response.tool_call
+            if next_call is None:
+                return (
+                    "我没有从本地曲库中确认到可播放的歌曲。",
+                    [],
+                    playback,
+                    None,
+                )
+            if next_call.name == f"{source}_catalog" and retrieval_count < 2:
+                value = self._tool_catalog_value(next_call.arguments, source)
+                if value is None:
+                    return await self._invalid_music_tool(session_id)
+                await self._append_catalog_retrieval(catalog, source, value)
+                if source == "browse":
+                    scope = ActiveMusicScope(kind="scene", category=value)
+                retrieval_count += 1
+                if not catalog:
+                    return await self._catalog_lookup_failed(session_id, text)
+                continue
+            if next_call.name == "select_catalog_tracks":
+                if self._is_reference_play_request(text):
+                    return (
+                        "我没能确认“他”指的是哪位歌手，请说完整歌手名。",
+                        [],
+                        playback,
+                        None,
+                    )
+                selected = self._select_catalog_tracks(catalog, next_call.arguments)
+                if selected is None:
+                    return await self._invalid_music_tool(session_id)
+                logger.info("Catalog selection accepted: kind=semantic candidates=%d", len(selected))
+                reply, tracks, selected_playback = await self._play_recommendation_immediately(
+                    user_id, session_id, selected[0], scope=scope
+                )
+                return reply, tracks, selected_playback, IntentType.PLAY
+            if next_call.name == "play_catalog_track":
+                if self._is_catalog_semantic_request(text):
+                    return await self._invalid_music_tool(session_id)
+                selected = self._select_referenced_catalog_track(catalog, next_call.arguments)
+                if selected is None:
+                    return (
+                        "我没能确认“他”指的是哪位歌手，请说完整歌手名。",
+                        [],
+                        playback,
+                        None,
+                    )
+                logger.info("Catalog selection accepted: kind=reference")
+                reply, tracks, selected_playback = await self._play_recommendation_immediately(
+                    user_id, session_id, selected, scope=scope
+                )
+                return reply, tracks, selected_playback, IntentType.PLAY
+            return await self._invalid_music_tool(session_id)
+
+    async def _append_catalog_retrieval(
+        self, catalog: dict[str, TrackDTO], source: str, value: str
+    ) -> None:
+        if source == "search":
+            tracks = await self._music.search_catalog_playable(value, limit=10)
+        else:
+            tracks = await self._music.browse_catalog_playable(value, limit=10)
+        existing_ids = {track.id for track in catalog.values()}
+        for track in tracks:
+            if track.id in existing_ids:
+                continue
+            ref = f"catalog-{len(catalog) + 1}"
+            catalog[ref] = track
+            existing_ids.add(track.id)
+        logger.info("Catalog retrieval ready: source=%s candidates=%d", source, len(catalog))
+
+    @staticmethod
+    def _tool_catalog_value(arguments: dict[str, object], source: str) -> str | None:
+        key = "query" if source == "search" else "category"
+        value = arguments.get(key)
+        if not isinstance(value, str):
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if source == "browse":
+            return cleaned if cleaned in _PLAYLIST_TAGS else None
+        return cleaned[:120]
+
+    async def _catalog_lookup_failed(
+        self, session_id: str, text: str
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        playback = await self._music.snapshot_dto(session_id)
+        if self._is_catalog_semantic_request(text):
+            reply = "暂时没有找到可播放的安静慢节奏歌曲。"
+        else:
+            reply = "暂时没有找到可播放的这首歌。"
+        return reply, [], playback, None
+
+    @staticmethod
+    def _catalog_context(catalog: dict[str, TrackDTO]) -> str:
+        if not catalog:
+            return "（没有找到可播放候选；可再搜索一次或向用户说明无法匹配。）"
+        lines = []
+        for ref, track in catalog.items():
+            artists = ", ".join(track.artists) or "未知歌手"
+            album = f"，专辑：{track.album}" if track.album else ""
+            lines.append(f"- {ref}: 《{track.name}》- {artists}{album}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _select_catalog_tracks(
+        catalog: dict[str, TrackDTO], arguments: dict[str, object]
+    ) -> list[TrackDTO] | None:
+        refs = arguments.get("refs")
+        if not isinstance(refs, list) or not 3 <= len(refs) <= 5:
+            return None
+        if not all(isinstance(ref, str) for ref in refs):
+            return None
+        if len(set(refs)) != len(refs) or any(ref not in catalog for ref in refs):
+            return None
+        return [catalog[ref] for ref in refs]
+
+    @staticmethod
+    def _select_referenced_catalog_track(
+        catalog: dict[str, TrackDTO], arguments: dict[str, object]
+    ) -> TrackDTO | None:
+        ref = arguments.get("ref")
+        artist = arguments.get("artist")
+        track_name = arguments.get("track_name")
+        if not all(isinstance(value, str) and value.strip() for value in (ref, artist, track_name)):
+            return None
+        track = catalog.get(ref)
+        if track is None or track.name.strip().casefold() != track_name.strip().casefold():
+            return None
+        if not any(name.strip().casefold() == artist.strip().casefold() for name in track.artists):
+            return None
+        return track
+
+    async def _execute_recommendation_tool_call(
+        self,
+        user_id: str,
+        session_id: str,
+        text: str,
+        history: list[dict[str, str]],
+        preferences: list[dict[str, str]],
+        call: MusicToolCall,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        """Try one model batch, then exactly one non-repeating replacement batch."""
+        failed: list[str] = []
+        attempted_candidate_keys: set[tuple[str, str]] = set()
+        current_call = call
+        for attempt in range(2):
+            candidates = self._tool_recommendation_candidates(current_call.arguments)
+            candidate_keys = {self._tool_candidate_key(title, artist) for title, artist in candidates}
+            if candidates and not candidate_keys.intersection(attempted_candidate_keys):
+                attempted_candidate_keys.update(candidate_keys)
+                tracks = await self._resolve_tool_recommendations(session_id, candidates)
+                if tracks:
+                    reply, shown_tracks, playback = await self._play_recommendation_immediately(
+                        user_id, session_id, tracks[0]
+                    )
+                    return reply, shown_tracks, playback, IntentType.PLAY
+                failed.extend(f"{artist} - {title}" for title, artist in candidates)
+            else:
+                failed.append("候选格式不符合要求或与上一轮重复")
+
+            if attempt == 1:
+                break
+            playback = await self._music.snapshot_dto(session_id)
+            retry_text = (
+                f"{text}\n本地无法播放这些候选：{'；'.join(failed)}。"
+                "请调用 recommend_and_play，改给 3 到 5 首不重复的新候选。"
+            )
+            try:
+                _record_llm_invocation("music_tool_retry")
+                retry = await self._llm.music_tool_call(
+                    user_text=retry_text,
+                    history=history,
+                    preferences=preferences,
+                    playback=self._tool_playback_context(session_id, playback),
+                )
+            except LLMError as exc:
+                logger.warning("LLM recommendation retry failed: %s", exc)
+                break
+            if retry.tool_call is None or retry.tool_call.name != "recommend_and_play":
+                break
+            current_call = retry.tool_call
+
+        self._pending_recommendations.pop(session_id, None)
+        return (
+            "暂时没有找到可播放的相近歌曲。",
+            [],
+            await self._music.snapshot_dto(session_id),
+            IntentType.PLAY,
+        )
+
+    @staticmethod
+    def _tool_recommendation_candidates(
+        arguments: dict[str, object],
+    ) -> list[tuple[str, str]]:
+        raw_candidates = arguments.get("candidates")
+        if not isinstance(raw_candidates, list) or not 3 <= len(raw_candidates) <= 5:
+            return []
+        candidates: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for item in raw_candidates:
+            if not isinstance(item, dict):
+                return []
+            title = item.get("title")
+            artist = item.get("artist")
+            if not isinstance(title, str) or not isinstance(artist, str):
+                return []
+            title = title.strip()
+            artist = artist.strip()
+            if not title or not artist:
+                return []
+            key = (re.sub(r"\s+", "", title).casefold(), artist.casefold())
+            if key in seen:
+                return []
+            seen.add(key)
+            candidates.append((title, artist))
+        return candidates
+
+    @staticmethod
+    def _tool_candidate_key(title: str, artist: str) -> tuple[str, str]:
+        return re.sub(r"\s+", "", title).casefold(), artist.casefold()
+
+    async def _resolve_tool_recommendations(
+        self, session_id: str, candidates: list[tuple[str, str]]
+    ) -> list[TrackDTO]:
+        """Resolve structured model candidates without a fallback search guess."""
+        playback = await self._music.snapshot_dto(session_id)
+        excluded = list(self._recent_recommendations.get(session_id, []))
+        excluded.extend(self._played_tracks_by_session.get(session_id, []))
+        if playback.current_track is not None:
+            excluded.append(playback.current_track)
+        resolved = await self._music.resolve_recommendation_tracks(candidates, limit=5)
+        tracks: list[TrackDTO] = []
+        used_ids: set[str] = set()
+        for title, artist in candidates:
+            track = next(
+                (
+                    candidate
+                    for candidate in resolved
+                    if candidate.id not in used_ids
+                    and candidate.name.strip().casefold() == title.casefold()
+                    and any(name.strip().casefold() == artist.casefold() for name in candidate.artists)
+                    and not any(
+                        self._same_recommendation_track(candidate, previous)
+                        for previous in excluded
+                    )
+                ),
+                None,
+            )
+            if track is not None:
+                tracks.append(track)
+                used_ids.add(track.id)
+        return tracks
+
+    async def _invalid_music_tool(
+        self, session_id: str
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        logger.warning("Rejected invalid music tool request")
+        return (
+            "我没有理解这个音乐控制请求，请换一种说法。",
+            [],
+            await self._music.snapshot_dto(session_id),
+            None,
+        )
+
     async def _handle_chat(
         self,
         user_id: str,
@@ -1231,6 +1943,7 @@ class Orchestrator:
         playback = await self._music.snapshot_dto(session_id)
         llm_history = self._history_with_session_summary(user_id, session_id, history)
         try:
+            _record_llm_invocation("chat")
             reply = await self._llm.chat(
                 user_text=text,
                 history=llm_history,

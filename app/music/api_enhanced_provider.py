@@ -93,6 +93,10 @@ class ApiEnhancedMusicProvider(MusicProvider):
         data = await self._post(
             self.SEARCH_PATH,
             {"keywords": query, "type": 1, "limit": limit, "offset": 0},
+            # api-enhanced caches POST routes without including the request
+            # body in its cache key. A stale cloudsearch response can make a
+            # completely unrelated track look like the current query result.
+            headers=self._CACHE_BYPASS_HEADERS,
         )
         if data.get("code") != 200:
             logger.info("cloudsearch non-200 code=%s", data.get("code"))

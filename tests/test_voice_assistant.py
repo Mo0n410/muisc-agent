@@ -160,6 +160,7 @@ def test_normalize_transcript_strips_trailing_punctuation() -> None:
     assert vc._normalize_transcript("你好.") == "你好"
     assert vc._normalize_transcript("播放 A.I.。") == "播放 A.I."
     assert vc._normalize_transcript("。。。") == ""
+    assert vc._normalize_transcript("换一首。😔") == "换一首"
 
 
 def test_normalize_transcript_preserves_internal_punctuation() -> None:
@@ -187,6 +188,11 @@ def test_correct_voice_transcript_only_changes_confirmed_homophone() -> None:
     # Emoji and unrelated ASR output must remain literal until a separately
     # confirmed correction rule exists.
     assert vc._correct_voice_transcript("我介绍一下人工智能。😔") == "我介绍一下人工智能。😔"
+
+
+def test_correct_voice_transcript_collapses_only_unambiguous_duplicate_play_command() -> None:
+    assert vc._correct_voice_transcript("放放一首他的童年") == "放一首他的童年"
+    assert vc._correct_voice_transcript("放放假") == "放放假"
 
 
 # ---------------------------------------------------------------- argparse / modes
@@ -668,6 +674,32 @@ def test_assistant_passes_normalized_transcript_to_orchestrator(
     assert "TTS 合成" in captured.out
     assert "TTS 播放" in captured.out
     assert "总计" in captured.out
+
+
+def test_assistant_strips_asr_emoji_from_display_and_orchestrator(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from app import voice_cli as vc_mod
+
+    runtime = _FakeRuntime()
+    monkeypatch.setattr(
+        vc_mod, "_build_pipeline", lambda settings: _build_pipeline_with("换一首。😔")
+    )
+    monkeypatch.setattr(
+        vc_mod, "build_application_runtime", AsyncMock(return_value=runtime)
+    )
+    monkeypatch.setattr(vc_mod, "PRE_RECORD_DELAY_SECONDS", 0.0)
+    inputs = iter(["", "/quit"])
+    monkeypatch.setattr(builtins, "input", lambda prompt="": next(inputs))
+
+    _run_main_in_isolated_loop(
+        vc_mod.main, (["--assistant", "--user-id", "u1", "--session-id", "sess-x"],)
+    )
+
+    assert runtime.orchestrator.handle.await_args.args == ("u1", "sess-x", "换一首")
+    output = capsys.readouterr().out
+    assert "识别结果：换一首。" in output
+    assert "😔" not in output
 
 
 def test_assistant_quit_closes_runtime_once(

@@ -18,11 +18,11 @@ _CN_ORDINALS = {
     "十": 10,
 }
 
-# Play commands. Strong prefixes ("播放" / "给我放" / "帮我放")
-# always enter PLAY. The single-character prefixes "放" / "来" only
-# enter PLAY when the remainder is an ordinal, a quantifier, or — for
-# "放" only — a single bridge space plus a query. This keeps "放心" /
-# "放假" / "来不及" / "来日方长" out of PLAY.
+# Play commands. Strong prefixes ("播放" / "给我放" / "帮我放") always
+# enter PLAY. ``放<文本>`` also becomes a *candidate* PLAY envelope, but
+# never starts audio locally: the model must still choose a validated music
+# tool. This allows natural title commands such as "放屋顶" while phrases
+# such as "放假" remain harmless chat when the model makes no tool call.
 _PLAY_STRONG_PREFIXES = ("播放", "给我放", "帮我放")
 _PLAY_ORDINAL_FULLMATCH = re.compile(
     r"^第\s*(\d+|[一二三四五六七八九十])\s*首$"
@@ -212,10 +212,9 @@ def parse_ordinal(text: str) -> int | None:
 def _match_play_command(normalized: str) -> Intent | None:
     """Recognise an imperative "play …" sentence.
 
-    Strong prefixes always enter PLAY; single-character prefixes only
-    do when the remainder is an ordinal, a quantifier, or — for "放"
-    only — a single bridge space plus a query. The ordinal regex is
-    matched against the *remainder*, so "第二首是谁唱的" stays CHAT.
+    The ordinal regex is matched against the remainder, so "第二首是谁唱的"
+    stays CHAT. A weak "放" is only a candidate envelope; it is not a local
+    playback authorisation.
     """
     for prefix in sorted(_PLAY_STRONG_PREFIXES, key=len, reverse=True):
         if normalized.startswith(prefix):
@@ -243,9 +242,9 @@ def _play_for(
     # 2) Quantifier + query (bare quantifier -> query=None).
     qm = _PLAY_QUANTIFIER_RE.match(remainder)
     if qm is not None:
-        return Intent(type=IntentType.PLAY, query=remainder[qm.end():] or None, index=None)
-    # 3) Strong prefix: verbatim query. Weak "放": single bridge space
-    #    plus query. Weak "来": no qualifier -> reject.
+        return _play_query_intent(remainder[qm.end():] or None)
+    # 3) Strong prefix: verbatim query. Weak "放" becomes a model-resolved
+    # candidate; weak "来" remains restricted to avoid ordinary phrases.
     if require_qualifier:
         return None
     if not remainder:
@@ -255,104 +254,13 @@ def _play_for(
     elif prefix in _PLAY_STRONG_PREFIXES:
         query = remainder
     else:
-        # Weak "放" without quantifier or bridge space would leak
-        # into 放心 / 放假 / 放弃 / 放大 / 放学.
-        return None
-    intent = Intent(type=IntentType.PLAY, query=query or None, index=None)
-    # If the (already-trimmed) query is shaped "X 的 Y", split it into
-    # (artist, track_name) so the music service can enforce a strict
-    # artist match instead of falling back to the first hit.
-    if intent.query:
-        artist, track = _split_artist_track(intent.query)
-        if artist and track:
-            intent = intent.model_copy(
-                update={"artist": artist, "track_name": track}
-            )
-    return intent
+        query = remainder
+    return _play_query_intent(query or None)
 
 
-# Conservative "X 的 Y" split for strict-mode PLAY.
-#
-# Phase 2 batch 3 follows a single rule: enable strict matching only
-# when the user clearly named both an artist and a track title in a
-# single sentence. False positives silently switch the music service
-# into a mode that refuses covers — which is the whole point of the
-# fix in batch 3 — so we err strongly on the side of NOT splitting.
-_PLAY_ARTIST_BAN = frozenset(
-    {
-        "我", "我的",
-        "你", "你的",
-        "他", "他的",
-        "她", "她的",
-        "我们", "我们的",
-        "你们", "你们的",
-        "他们", "他们的",
-        "她们", "她们的",
-        "它", "它的",
-    }
-)
-# ``<artist> 的 <track_name>``： 整句匹配 (match, 不 search) 防止
-# ``的`` 出现在中段。 ``+?`` 限制 artist 非贪婪 — 但因为
-# ``[^的]+?`` 在 ``[^的]+`` 处贪婪到终点且再退一格， 实际等于
-# ``最小匹配``。 我们用 ``+?`` 以便 artist 不会过度扩张。
-_PLAY_ARTIST_TRACK = re.compile(r"^(?P<artist>[^的]+?)的(?P<track>[^的]+)$")
-# Generic track-name stop-words: phrases like "的歌" / " 的音乐"
-# must not be treated as a "real" track name. Any match against this
-# set forces ``strict_mode`` off so the user can still play a song
-# they meant.
-_PLAY_GENERIC_TRACK_TOKENS = frozenset(
-    {
-        "歌", "歌曲", "音乐", "曲子", "乐曲", "作品",
-        "一首歌", "一首歌曲",
-    }
-)
-def _split_artist_track(query: str) -> tuple[str | None, str | None]:
-    """Produce a *candidate* ``(artist, track)`` pair for queries shaped
-    like ``<artist> 的 <track>``.
-
-    This helper only extracts the textual form. It does NOT decide
-    whether the strict-mode PLAY should actually fire — the music
-    service re-confirms the artist against the upstream catalogue
-    (see ``MusicService.play``). As a result we can afford to be
-    conservative on basic hygiene and let the catalogue decide on the
-    rest.
-
-    Conservative exclusions (any one disqualifies the split):
-      1. The full query must contain exactly one ``的`` (multiple
-         occurrences are ambiguous).
-      2. The artist must not be a pronoun / possessor in
-         ``_PLAY_ARTIST_BAN`` (e.g. "我的", "你的").
-      3. After punctuation cleanup, the artist must be at least
-         two characters long.
-      4. After punctuation cleanup, the track name must be at least
-         two characters long.
-      5. The track name must not be a generic noun (e.g. "歌",
-         "音乐", "曲子") — these describe a *category* of music, not
-         a specific track the strict match can verify.
-
-    False positives such as "夏天的风" / "适合睡觉的白噪音" are
-    NOT excluded here. Hard-coded scene or descriptor blacklists are
-    not maintainable; instead the music service is responsible for
-    deciding whether the candidate artist is a real artist by
-    checking the upstream search results.
-    """
-    if not query:
-        return None, None
-    raw = query.strip()
-    if raw.count("的") != 1:
-        return None, None
-    m = _PLAY_ARTIST_TRACK.match(raw)
-    if m is None:
-        return None, None
-    artist = _strip_trailing_punct(m.group("artist")).strip()
-    track = _strip_trailing_punct(m.group("track")).strip()
-    if len(artist) < 2 or len(track) < 2:
-        return None, None
-    if artist in _PLAY_ARTIST_BAN:
-        return None, None
-    if track in _PLAY_GENERIC_TRACK_TOKENS:
-        return None, None
-    return artist, track
+def _play_query_intent(query: str | None) -> Intent:
+    """Build a local envelope; model tools resolve content semantics."""
+    return Intent(type=IntentType.PLAY, query=query, index=None)
 
 
 _TRAILING_PUNCT = "。.，,！!？?；;：: \t\u3000"

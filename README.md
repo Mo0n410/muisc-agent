@@ -134,7 +134,7 @@ app/
     mock_provider.py  MockMusicProvider
     api_enhanced_provider.py  上游 adapter（含真实映射）
     player.py         MpvPlayer (JSON IPC) + FakePlayer
-    service.py        MusicService（每 session 状态）
+    service.py        MusicService（全局单播放器状态）
     music_provider_factory.py
   repositories/
     conversation_repository.py
@@ -146,9 +146,15 @@ scripts/smoke_test.py
 
 ## 责任划分与 CHAT 安全护栏
 
-- Gemini 仅负责聊天和文字推荐；实际音乐动作必须由规则路由和 MusicService 执行。
+- 本地规则优先处理暂停、继续、上一/下一首、音量、序号选择、历史查询等高置信控制；所有带音乐内容的播放请求由 Gemini 的受限 function calling 结构化解释。模型只能请求声明的工具，不能访问 MPV、URL、shell、用户 ID 或 session ID。
+- 实际音乐动作始终由本地 Orchestrator 和 MusicService 执行。`play_artist` 只从 `artists` 精确匹配的候选中自动播放第一首；`play_song` 分别支持精确歌名和严格歌手+歌名；慢节奏、安静、适合睡觉等场景推荐使用最接近的 `browse_catalog` 分类，而“他的某首歌”使用本地曲库搜索。每次成功播放会保存该 Session 的结构化请求范围，因此“放首周杰伦的歌”后说“换首别的/再换一首”会在周杰伦的可播作品中排除当前曲目和本会话已播曲目；不会从合作曲目的多位歌手反推范围。模型只看到临时 `catalog-N` 引用、歌名、歌手和专辑，随后从这些引用中选择。语义推荐选 3～5 个引用，本地播放第一个 URL 已验证的候选；指代点歌必须声明并严格匹配歌手和歌名。两次曲库检索仍无候选时，本地直接返回未找到可播放歌曲，不再发起第三次模型调用。
 - CHAT 回复包含虚假播放宣称（如「正在播放」「为你播放」「马上播放」等）时，系统会替换为未执行提示，不会让 LLM 的幻觉回复到达用户。
+- 只有一个本地 MPV 播放器，因此当前曲目、队列、播放状态和音量为全局共享，最后一个操作生效；对话、偏好、播放历史和推荐指代仍按 user/session 隔离。
+- 播放队列是实际成功启动歌曲的时间线，不是搜索列表：搜索仅支持“播放第 N 首”，每次成功点播才追加队列；回退后点播新歌会截断未来分支，上一首/下一首只在该时间线移动。
 - Gemini 3.5 Flash 使用 `ThinkingLevel.MINIMAL` 并关闭 `include_thoughts`，避免隐藏思考消耗 `max_output_tokens` 预算并导致短回复截断。
+- 语音 CLI 每轮编排结束会输出 `Turn completed: ... llm_invoked=<true/false> llm_calls=<n>`；模型调用另记录 `chat`、`music_tool`、`catalog_selection` 模式，不记录用户原文。
+- 直接点歌不再播放上游搜索响应的原始首条：`play_song` 只允许规范化精确歌名或严格歌手+歌名，`play_artist` 才允许 `artists` 精确匹配的首个可播候选。因此“播放周杰伦的歌”不会因曲库存在《周杰伦的歌》而播放其他歌手。场景描述交给曲库工具链处理。
+- “推荐一首慢节奏、安静点的歌”“播放适合睡觉的音乐”等场景表达不会落到热歌榜；语音转写的“放放一首他的 X”会保守归一为“放一首他的 X”，再进入严格指代播放。
 - 用户明确说「播放某歌手的某首歌」时，系统严格校验 TrackDTO.artists 字段；只有歌手精确匹配（忽略大小写与首尾空白）才会播放，找不到时返回「没有找到X演唱的《Y》」并拒绝静默换歌。受版权限制时同样明确提示，而不是落给用户一首 Lucky小爱或钢琴版的同名翻唱。
 
 ## 故障排查

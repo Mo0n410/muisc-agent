@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import logging
+from unittest.mock import AsyncMock
+
 import pytest
 
 from app.db import Database
 from app.intent_router import IntentRouter
-from app.llm.base import LLMError
+from app.llm.base import LLMError, MusicToolCall, MusicToolResponse
 from app.llm.fake import FakeChatLLM
 from app.music.mock_provider import MockMusicProvider
 from app.music.player import FakePlayer
@@ -14,7 +17,7 @@ from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.playback_history_repository import PlaybackHistoryRepository
 from app.repositories.preference_repository import PreferenceRepository
 from app.repositories.session_summary_repository import SessionSummaryRepository
-from app.schemas import IntentType
+from app.schemas import IntentType, TrackDTO
 
 
 def _build_orchestrator(
@@ -49,6 +52,255 @@ def orch_pair(temp_db_path: Path):
 
 # Local import to avoid collection-time confusion with Path type aliasing.
 from pathlib import Path  # noqa: E402
+
+
+class ToolCallingLLM(FakeChatLLM):
+    """Test double that returns a finite sequence of model tool requests."""
+
+    def __init__(self, calls: list[MusicToolCall]) -> None:
+        super().__init__()
+        self.tool_calls = list(calls)
+        self.tool_requests: list[dict[str, object]] = []
+
+    async def music_tool_call(self, user_text, history, preferences, playback):
+        self.tool_requests.append(
+            {
+                "user_text": user_text,
+                "history": list(history),
+                "preferences": list(preferences),
+                "playback": dict(playback),
+            }
+        )
+        return MusicToolResponse(tool_call=self.tool_calls.pop(0))
+
+
+@pytest.mark.asyncio
+async def test_complex_volume_phrase_uses_a_validated_tool_call(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [MusicToolCall(name="adjust_volume", arguments={"direction": "down"})]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    response = await orch.handle("u1", "s1", "把声音调到刚好能听见")
+
+    assert response.intent.type == IntentType.SET_VOLUME
+    assert response.playback.volume == 45
+    assert response.reply == "音量已设置为 45。"
+    assert player.actions == [("set_volume", {"volume": 45})]
+    assert llm.tool_requests[0]["playback"] == {
+        "status": "idle",
+        "volume": 60,
+        "current_track": None,
+        "active_request_scope": None,
+    }
+
+
+@pytest.mark.asyncio
+async def test_complex_recommendation_searches_catalog_then_plays_selected_track(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="browse_catalog", arguments={"category": "轻音乐"}
+            ),
+            MusicToolCall(
+                name="select_catalog_tracks",
+                arguments={"refs": ["catalog-1", "catalog-2", "catalog-3"]},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
+
+    response = await orch.handle("u1", "s1", "给我推荐一首慢节奏，安静点的歌")
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.reply.startswith("正在播放：晴天")
+    assert [action[0] for action in player.actions] == ["play"]
+    assert len(llm.tool_requests) == 2
+    assert "catalog-1" in str(llm.tool_requests[-1]["user_text"])
+    assert "http://" not in str(llm.tool_requests[-1]["user_text"])
+
+
+@pytest.mark.asyncio
+async def test_catalog_selection_rejects_fabricated_or_duplicate_refs(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+            MusicToolCall(
+                name="select_catalog_tracks",
+                arguments={"refs": ["catalog-1", "catalog-1", "invented"]},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
+
+    response = await orch.handle("u1", "s1", "来点和刚才类似但更轻快的歌")
+
+    assert "没有理解" in response.reply
+    assert player.actions == []
+    assert len(llm.tool_requests) == 3
+
+
+@pytest.mark.asyncio
+async def test_pronoun_play_requires_a_strict_catalog_reference(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="search_catalog", arguments={"query": "周杰伦"}),
+            MusicToolCall(
+                name="play_catalog_track",
+                arguments={
+                    "ref": "catalog-1",
+                    "artist": "周杰伦",
+                    "track_name": "晴天",
+                },
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    response = await orch.handle("u1", "s1", "放一首他的晴天")
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "晴天"
+    assert response.playback.current_track.artists == ["周杰伦"]
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_pronoun_play_rejects_a_multi_track_catalog_selection(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="search_catalog", arguments={"query": "周杰伦"}),
+            MusicToolCall(name="search_catalog", arguments={"query": "陈奕迅"}),
+            MusicToolCall(
+                name="select_catalog_tracks",
+                arguments={"refs": ["catalog-1", "catalog-2", "catalog-3"]},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    response = await orch.handle("u1", "s1", "播放他的晴天")
+
+    assert "没能确认" in response.reply
+    assert player.actions == []
+
+
+@pytest.mark.asyncio
+async def test_semantic_catalog_request_rejects_a_single_track_selection(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+            MusicToolCall(
+                name="play_catalog_track",
+                arguments={
+                    "ref": "catalog-1",
+                    "artist": "周杰伦",
+                    "track_name": "晴天",
+                },
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
+
+    response = await orch.handle("u1", "s1", "播放适合睡觉的音乐")
+
+    assert "没有理解" in response.reply
+    assert player.actions == []
+
+
+@pytest.mark.asyncio
+async def test_second_empty_catalog_browse_stops_without_a_third_llm_call(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    response = await orch.handle("u1", "s1", "播放适合睡觉的音乐")
+
+    assert response.reply == "暂时没有找到可播放的安静慢节奏歌曲。"
+    assert player.actions == []
+    assert len(llm.tool_requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_unknown_model_tool_never_reaches_the_player(temp_db_path: Path) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [MusicToolCall(name="mpv_command", arguments={"command": "quit"})]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    response = await orch.handle("u1", "s1", "来点类似刚才的歌")
+
+    assert response.intent.type == IntentType.PLAY
+    assert "没有理解" in response.reply
+    assert player.actions == []
+
+
+@pytest.mark.asyncio
+async def test_turn_log_reports_whether_llm_was_invoked(
+    temp_db_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    orch, _, _ = _build_orchestrator(db)
+
+    with caplog.at_level(logging.INFO, logger="app.orchestrator"):
+        await orch.handle("u1", "s1", "暂停")
+    assert any(
+        "Turn completed: intent=pause llm_invoked=False llm_calls=0" in record.message
+        for record in caplog.records
+    )
+
+    caplog.clear()
+    with caplog.at_level(logging.INFO, logger="app.orchestrator"):
+        await orch.handle("u1", "s1", "你好")
+    assert any("LLM invoked: mode=chat call=1" in record.message for record in caplog.records)
+    assert any(
+        "Turn completed: intent=chat llm_invoked=True llm_calls=1" in record.message
+        for record in caplog.records
+    )
 
 # ============================================================
 # Phase 2 batch 3: artist + track_name strict mode
@@ -140,12 +392,22 @@ async def test_play_with_artist_and_track_refuses_cover(
     """
     db = Database(temp_db_path)
     db.initialize()
-    orch, player, _ = _build_orchestrator(db)
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="play_song",
+                arguments={
+                    "query": "周杰伦的晴天",
+                    "artist": "周杰伦",
+                    "track_name": "晴天",
+                },
+            )
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
     _replace_晴天_catalog(orch, only_cover=True, add_real_artist=True)
     response = await orch.handle("u1", "s1", "播放周杰伦的晴天")
     assert response.intent.type.value == "play"
-    assert response.intent.artist == "周杰伦"
-    assert response.intent.track_name == "晴天"
     # The reply rejects the play.
     assert "没有找到周杰伦演唱的《晴天》" in response.reply
     # No playback was started.
@@ -158,6 +420,201 @@ async def test_play_with_artist_and_track_refuses_cover(
     ]
     assert "播放周杰伦的晴天" in contents
     assert any("没有找到周杰伦演唱的《晴天》" in m for m in contents)
+
+
+@pytest.mark.asyncio
+async def test_generic_artist_play_with_asr_emoji_uses_local_exact_artist_match(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"})]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider._catalog.append(
+        TrackDTO(
+            id="title-collision",
+            name="周杰伦的歌",
+            artists=["绿叶花开"],
+            playable_url="http://example/audio.mp3",
+            source="mock",
+        )
+    )
+
+    response = await orch.handle("u1", "s1", "放一首周杰伦的歌。😔")
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.artists == ["周杰伦"]
+    assert response.playback.current_track.name != "周杰伦的歌"
+    assert response.reply.startswith("正在播放：晴天")
+    assert len(llm.tool_requests) == 1
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_bare_change_inherits_successful_artist_scope_and_skips_current_track(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"}),
+            MusicToolCall(
+                name="play_artist",
+                arguments={"artist": "周杰伦", "exclude_current": True},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    first = await orch.handle("u1", "s1", "放首周杰伦的歌")
+    changed = await orch.handle("u1", "s1", "换首别的")
+
+    assert first.playback.current_track is not None
+    assert first.playback.current_track.name == "晴天"
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.name == "稻香"
+    assert llm.tool_requests[1]["playback"]["active_request_scope"] == {
+        "kind": "artist",
+        "artist": "周杰伦",
+    }
+    assert [action[0] for action in player.actions] == ["play", "play"]
+
+
+@pytest.mark.asyncio
+async def test_bare_change_rejects_browse_outside_active_artist_scope(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"}),
+            MusicToolCall(name="browse_catalog", arguments={"category": "流行"}),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    await orch.handle("u1", "s1", "放首周杰伦的歌")
+    changed = await orch.handle("u1", "s1", "换首别的")
+
+    assert "没有理解" in changed.reply
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.name == "晴天"
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_repeated_artist_changes_accept_asr_variants_and_skip_session_history(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"}),
+            MusicToolCall(
+                name="play_artist",
+                arguments={"artist": "周杰伦", "exclude_current": True},
+            ),
+            MusicToolCall(
+                name="play_artist",
+                arguments={"artist": "周杰伦", "exclude_current": True},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider._catalog.append(
+        TrackDTO(
+            id="mock-5",
+            name="七里香",
+            artists=["周杰伦"],
+            playable_url="http://example/audio.mp3",
+            source="mock",
+        )
+    )
+
+    first = await orch.handle("u1", "s1", "放首周杰伦")
+    second = await orch.handle("u1", "s1", "换一首。😔")
+    third = await orch.handle("u1", "s1", "再换一首")
+
+    assert [
+        response.playback.current_track.name
+        for response in (first, second, third)
+        if response.playback.current_track is not None
+    ] == ["晴天", "稻香", "七里香"]
+    assert [action[0] for action in player.actions] == ["play", "play", "play"]
+
+
+@pytest.mark.asyncio
+async def test_no_space_title_play_is_resolved_by_music_tool(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="play_song", arguments={"query": "屋顶", "track_name": "屋顶"}
+            )
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider._catalog.append(
+        TrackDTO(
+            id="roof",
+            name="屋顶",
+            artists=["周杰伦", "温岚"],
+            playable_url="http://example/audio.mp3",
+            source="mock",
+        )
+    )
+
+    response = await orch.handle("u1", "s1", "放屋顶")
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "屋顶"
+    assert response.reply.startswith("正在播放：屋顶")
+    assert len(llm.tool_requests) == 1
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_named_change_track_uses_tool_and_appends_playback_timeline(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="play_song", arguments={"query": "晴天", "track_name": "晴天"}
+            ),
+            MusicToolCall(
+                name="play_song", arguments={"query": "十年", "track_name": "十年"}
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+
+    await orch.handle("u1", "s1", "播放晴天")
+    changed = await orch.handle("u1", "s1", "换一首十年")
+    previous = await orch.handle("u1", "s1", "上一首")
+
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.name == "十年"
+    assert previous.playback.current_track is not None
+    assert previous.playback.current_track.name == "晴天"
+    assert [track.name for track in previous.playback.queue] == ["晴天", "十年"]
+    assert len(llm.tool_requests) == 2
+    assert [action[0] for action in player.actions] == ["play", "play", "play"]
 
 
 @pytest.mark.asyncio
@@ -1013,21 +1470,29 @@ async def test_conditioned_generic_play_uses_verified_recommendation_flow(
 ) -> None:
     db = Database(temp_db_path)
     db.initialize()
-
-    class RecommendingLLM(FakeChatLLM):
-        async def chat(self, user_text, history, preferences):
-            assert user_text == "放首轻快点的歌"
-            return "我推荐《稻香》。"
-
-    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+            MusicToolCall(
+                name="select_catalog_tracks",
+                arguments={"refs": ["catalog-2", "catalog-1", "catalog-3"]},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
 
     response = await orch.handle("u1", "s1", "放首轻快点的歌")
 
     assert response.intent.type == IntentType.PLAY
     assert response.playback.current_track is not None
     assert response.playback.current_track.name == "稻香"
-    assert response.reply == "正在播放：稻香 - 周杰伦"
+    assert response.reply.startswith("正在播放：稻香")
     assert [action[0] for action in player.actions] == ["play"]
+    assert len(llm.tool_requests) == 2
 
 
 @pytest.mark.asyncio
@@ -1190,7 +1655,7 @@ async def test_change_track_starts_a_different_recommendation_immediately(
     assert changed.intent.type == IntentType.PLAY
     assert changed.playback.current_track is not None
     assert changed.playback.current_track.name == "稻香"
-    assert changed.reply == "正在播放：稻香 - 周杰伦"
+    assert changed.reply.startswith("正在播放：稻香")
     assert "播放第一首" not in changed.reply
     assert [action[0] for action in player.actions].count("play") == 2
     rows = db.fetchall("SELECT track_name FROM playback_history ORDER BY id")
@@ -1198,10 +1663,10 @@ async def test_change_track_starts_a_different_recommendation_immediately(
 
 
 @pytest.mark.asyncio
-async def test_change_track_falls_back_to_a_playable_related_song(
+async def test_change_track_does_not_replace_an_unavailable_explicit_tool_song(
     temp_db_path: Path,
 ) -> None:
-    """Unavailable LLM suggestions do not stop an unqualified song change."""
+    """An explicit unavailable tool request cannot silently change song."""
     db = Database(temp_db_path)
     db.initialize()
 
@@ -1217,11 +1682,9 @@ async def test_change_track_falls_back_to_a_playable_related_song(
 
     assert changed.intent.type == IntentType.PLAY
     assert changed.playback.current_track is not None
-    assert changed.playback.current_track.name == "十年"
-    assert changed.reply == "正在播放：十年 - 陈奕迅"
-    assert "不存在" not in changed.reply
-    assert "版权限制" not in changed.reply
-    assert [action[0] for action in player.actions].count("play") == 2
+    assert changed.playback.current_track.name == "晴天"
+    assert "没有找到" in changed.reply
+    assert [action[0] for action in player.actions].count("play") == 1
 
 
 @pytest.mark.asyncio
@@ -1457,7 +1920,7 @@ async def test_qualified_change_track_starts_a_new_recommendation_immediately(
     assert changed.intent.type == IntentType.PLAY
     assert changed.playback.current_track is not None
     assert changed.playback.current_track.name == "稻香"
-    assert changed.reply == "正在播放：稻香 - 周杰伦"
+    assert changed.reply.startswith("正在播放：稻香")
     assert [action[0] for action in player.actions].count("play") == 2
 
 
@@ -1469,12 +1932,23 @@ async def test_similar_to_last_track_starts_a_local_change(
     db = Database(temp_db_path)
     db.initialize()
 
-    class RecommendingLLM(FakeChatLLM):
-        async def chat(self, user_text, history, preferences):
-            assert user_text == "来一首类似刚才那首的"
-            return "我推荐《稻香》。"
-
-    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="play_song", arguments={"query": "晴天", "track_name": "晴天"}
+            ),
+            MusicToolCall(name="browse_catalog", arguments={"category": "轻音乐"}),
+            MusicToolCall(
+                name="select_catalog_tracks",
+                arguments={"refs": ["catalog-2", "catalog-1", "catalog-3"]},
+            ),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
     await orch.handle("u1", "s1", "播放晴天")
 
     changed = await orch.handle("u1", "s1", "来一首类似刚才那首的")
@@ -1482,7 +1956,7 @@ async def test_similar_to_last_track_starts_a_local_change(
     assert changed.intent.type == IntentType.PLAY
     assert changed.playback.current_track is not None
     assert changed.playback.current_track.name == "稻香"
-    assert changed.reply == "正在播放：稻香 - 周杰伦"
+    assert changed.reply.startswith("正在播放：稻香")
     assert [action[0] for action in player.actions].count("play") == 2
 
 

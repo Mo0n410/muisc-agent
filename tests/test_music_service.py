@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -7,7 +8,7 @@ import pytest
 from app.music.mock_provider import MockMusicProvider
 from app.music.player import FakePlayer
 from app.music.service import STATUS_IDLE, STATUS_PAUSED, STATUS_PLAYING, MusicService
-from app.schemas import TrackDTO
+from app.schemas import MusicRequestKind, TrackDTO
 
 
 @pytest.fixture
@@ -33,7 +34,7 @@ async def test_play_index_from_results(service: MusicService) -> None:
     assert result.reply.startswith("正在播放")
     assert "稻香" in result.reply
     snap = await service.snapshot_dto("s1")
-    assert snap.queue_index == 1
+    assert snap.queue_index == 0
     assert snap.status == STATUS_PLAYING
 
 
@@ -79,14 +80,38 @@ async def test_play_by_name_triggers_new_search_when_not_in_results(
 async def test_next_and_previous(service: MusicService) -> None:
     await service.search("s1", "周杰伦", limit=10)
     await service.play("s1", index=0)
-    nxt = await service.next("s1")
-    assert nxt.reply.startswith("正在播放")
-    snap = await service.snapshot_dto("s1")
-    assert snap.queue_index == 1
+    await service.play("s1", index=1)
     prev = await service.previous("s1")
     assert prev.reply.startswith("正在播放")
     snap = await service.snapshot_dto("s1")
     assert snap.queue_index == 0
+    nxt = await service.next("s1")
+    assert nxt.reply.startswith("正在播放")
+    snap = await service.snapshot_dto("s1")
+    assert snap.queue_index == 1
+
+
+@pytest.mark.asyncio
+async def test_playback_queue_tracks_successful_starts_and_truncates_future(
+    service: MusicService,
+) -> None:
+    await service.search("s1", "周杰伦", limit=10)
+    await service.play("s1", index=0)  # 晴天
+    await service.play("s1", index=1)  # 稻香
+    await service.search("s1", "陈奕迅", limit=10)
+    await service.play("s1", index=0)  # 十年
+
+    timeline = await service.snapshot_dto("s1")
+    assert [track.name for track in timeline.queue] == ["晴天", "稻香", "十年"]
+    assert timeline.queue_index == 2
+
+    await service.previous("s1")
+    await service.search("s1", "林俊杰", limit=10)
+    await service.play("s1", index=0)  # 江南, replaces future 十年
+
+    timeline = await service.snapshot_dto("s1")
+    assert [track.name for track in timeline.queue] == ["晴天", "稻香", "江南"]
+    assert timeline.queue_index == 2
 
 
 @pytest.mark.asyncio
@@ -122,13 +147,17 @@ async def test_set_volume(service: MusicService) -> None:
 
 
 @pytest.mark.asyncio
-async def test_sessions_are_isolated(service: MusicService) -> None:
+async def test_player_state_is_global_across_sessions(service: MusicService) -> None:
     await service.search("s1", "周杰伦", limit=10)
     await service.play("s1", index=0)
     snap1 = await service.snapshot_dto("s1")
     snap2 = await service.snapshot_dto("s2")
     assert snap1.current_track is not None
-    assert snap2.current_track is None
+    assert snap2.current_track is not None
+    assert snap2.current_track.id == snap1.current_track.id
+
+    await service.set_volume("s2", 25)
+    assert (await service.snapshot_dto("s1")).volume == 25
 
 
 @pytest.mark.asyncio
@@ -184,6 +213,28 @@ async def test_curated_recommendation_tracks_verify_urls_and_skip_session_refere
     assert [track.name for track in tracks] == ["新歌", "另一首"]
     provider.recommendation_candidates.assert_awaited_once_with("华语", limit=12)
     assert all(track.playable_url for track in tracks)
+
+
+@pytest.mark.asyncio
+async def test_browse_catalog_returns_only_verified_tracks_without_changing_player_state(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    provider = MockMusicProvider(playable_url="")
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            TrackDTO(id="1", name="可播放", artists=["甲"], playable_url="http://audio/1"),
+            TrackDTO(id="2", name="不可播放", artists=["乙"]),
+        ]
+    )
+    service = MusicService(provider=provider, player=FakePlayer())
+
+    with caplog.at_level(logging.INFO, logger="app.music.service"):
+        tracks = await service.browse_catalog_playable("轻音乐", limit=10)
+
+    assert [track.name for track in tracks] == ["可播放"]
+    assert (await service.snapshot_dto("s1")).status == STATUS_IDLE
+    provider.recommendation_candidates.assert_awaited_once_with("轻音乐", limit=40)
+    assert "source=browse metadata_matches=2 playable_candidates=1" in caplog.text
 
 
 # ----------------------------------------------------- now_playing paused vs idle
@@ -391,13 +442,12 @@ async def test_strict_match_rejects_substring_in_artists_field() -> None:
     result = await service.play(
         "s1", query="周杰伦的晴天", artist="周杰伦", track_name="晴天"
     )
-    # The artist candidate "周杰伦" is not a real artist in the
-    # upstream catalogue, so the service falls back to the non-strict
-    # "first hit" path — it does NOT return the strict-miss refusal.
+    # The artist candidate "周杰伦" is not a real artist in the upstream
+    # catalogue. With no exact title or artist match, the service must not
+    # turn the unrelated first hit into an automatic playback.
     assert "没有找到周杰伦演唱的《晴天》" not in result.reply
-    # The non-strict path plays the first hit (the Lucky小爱 cover).
-    assert result.playback.status == "playing"
-    assert any(action[0] == "play" for action in player.actions)
+    assert result.playback.status == "idle"
+    assert all(action[0] != "play" for action in player.actions)
 
     # Now add a real "周杰伦" track under a different song so the
     # artist-verification search *does* return a "周杰伦" hit. Strict
@@ -410,18 +460,12 @@ async def test_strict_match_rejects_substring_in_artists_field() -> None:
     )
     print(f"DEBUG 2nd call reply: {result.reply!r}")
     assert "没有找到周杰伦演唱的《晴天》" in result.reply
-    # The second call must not have added a fresh ``play`` action;
-    # the first call's Lucky小爱 cover is allowed to remain in the
-    # player's history.
-    assert sum(1 for a in player.actions if a[0] == "play") == 1
+    assert all(action[0] != "play" for action in player.actions)
 
 
 @pytest.mark.asyncio
-async def test_non_strict_play_still_uses_old_logic() -> None:
-    """Playing a track by title only (``artist=None``) keeps the old
-    'first hit' behaviour — strict mode only kicks in when both
-    artist and track_name are populated.
-    """
+async def test_non_strict_play_uses_an_exact_title_match() -> None:
+    """Title-only playback may choose an exact title without artist context."""
     provider = _ScriptedProvider([
         _track("晴天", ["Lucky小爱"]),
         _track("晴天", ["周杰伦"]),
@@ -430,10 +474,134 @@ async def test_non_strict_play_still_uses_old_logic() -> None:
     service = MusicService(provider=provider, player=player, default_volume=60)
 
     result = await service.play("s1", query="晴天")
-    # The first hit is picked — Lucky小爱, NOT 周杰伦. This documents
-    # the current (non-strict) behaviour.
+    # Both entries are exact title matches, so the provider ordering remains
+    # a valid version-selection tie-breaker without accepting an unrelated
+    # search result.
     assert result.playback.current_track is not None
     assert "Lucky小爱" in result.playback.current_track.artists
+
+
+@pytest.mark.asyncio
+async def test_artist_only_play_skips_unrelated_first_result() -> None:
+    provider = _ScriptedProvider(
+        [
+            _track("奢侈品", ["BOBBYNOPEACE"], track_id="unrelated"),
+            _track("晴天", ["周杰伦"], track_id="jay"),
+        ],
+        playable_url="http://example/audio.mp3",
+    )
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+
+    result = await service.play("s1", query="周杰伦")
+
+    assert result.playback.current_track is not None
+    assert result.playback.current_track.id == "jay"
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_generic_artist_play_uses_exact_artist_after_no_title_match() -> None:
+    provider = _ScriptedProvider(
+        [
+            _track("奢侈品", ["BOBBYNOPEACE"], track_id="unrelated"),
+            _track("晴天", ["周杰伦"], track_id="jay"),
+        ],
+        playable_url="http://example/audio.mp3",
+    )
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+
+    result = await service.play(
+        "s1", query="周杰伦", request_kind=MusicRequestKind.ARTIST_PLAY
+    )
+
+    assert result.playback.current_track is not None
+    assert result.playback.current_track.id == "jay"
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_generic_artist_play_refuses_unrelated_results() -> None:
+    provider = _ScriptedProvider(
+        [_track("奢侈品", ["BOBBYNOPEACE"], track_id="unrelated")],
+        playable_url="http://example/audio.mp3",
+    )
+    service = MusicService(provider=provider, player=FakePlayer(), default_volume=60)
+
+    result = await service.play(
+        "s1", query="周杰伦", request_kind=MusicRequestKind.ARTIST_PLAY
+    )
+
+    assert result.reply == "没有找到周杰伦的可播放歌曲。"
+    assert result.playback.status == STATUS_IDLE
+
+
+@pytest.mark.asyncio
+async def test_artist_play_excluding_current_uses_a_different_exact_artist_track() -> None:
+    provider = _ScriptedProvider(
+        [
+            _track("晴天", ["周杰伦"], track_id="jay-1"),
+            _track("稻香", ["周杰伦"], track_id="jay-2"),
+        ],
+        playable_url="http://example/audio.mp3",
+    )
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+
+    first = await service.play(
+        "s1", query="周杰伦", request_kind=MusicRequestKind.ARTIST_PLAY
+    )
+    changed = await service.play(
+        "s1",
+        query="周杰伦",
+        request_kind=MusicRequestKind.ARTIST_PLAY,
+        exclude_current=True,
+    )
+
+    assert first.playback.current_track is not None
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.id == "jay-2"
+    assert [action[0] for action in player.actions] == ["play", "play"]
+
+
+@pytest.mark.asyncio
+async def test_artist_play_excluding_only_current_track_keeps_player_unchanged() -> None:
+    provider = _ScriptedProvider(
+        [_track("晴天", ["周杰伦"], track_id="jay-1")],
+        playable_url="http://example/audio.mp3",
+    )
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+    await service.play("s1", query="周杰伦", request_kind=MusicRequestKind.ARTIST_PLAY)
+
+    result = await service.play(
+        "s1",
+        query="周杰伦",
+        request_kind=MusicRequestKind.ARTIST_PLAY,
+        exclude_current=True,
+    )
+
+    assert result.reply == "没有找到周杰伦的其他可播放歌曲。"
+    assert result.playback.current_track is not None
+    assert result.playback.current_track.id == "jay-1"
+    assert [action[0] for action in player.actions] == ["play"]
+
+
+@pytest.mark.asyncio
+async def test_unmatched_query_never_plays_the_raw_first_search_result() -> None:
+    provider = _ScriptedProvider(
+        [_track("奢侈品", ["BOBBYNOPEACE"], track_id="unrelated")],
+        playable_url="http://example/audio.mp3",
+    )
+    player = FakePlayer()
+    service = MusicService(provider=provider, player=player, default_volume=60)
+
+    result = await service.play("s1", query="他的我想念")
+
+    assert "没有找到可播放" in result.reply
+    assert result.playback.status == "idle"
+    assert player.actions == []
 
 
 @pytest.mark.asyncio
@@ -449,11 +617,10 @@ async def test_strict_match_with_only_strict_candidates_updates_search_results()
         "s1", query="周杰伦的晴天", artist="周杰伦", track_name="晴天"
     )
 
-    state = service._state_for.__self__ if False else None  # noqa: F841
-    # Inspect the session's persisted search results. Strict mode
+    # Inspect the single global player's persisted search results. Strict mode
     # rebuilds the queue with the strict match first, so the catalog
     # is preserved but the matched track now leads.
-    stored = service._states["s1"]  # type: ignore[attr-defined]
+    stored = service._state  # type: ignore[attr-defined]
     assert len(stored.search_results) == 3
     assert [t.artists[0] for t in stored.search_results] == [
         "周杰伦", "Lucky小爱", "纪钧瀚",

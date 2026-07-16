@@ -7,7 +7,7 @@ from enum import Enum
 
 from app.music.player import AudioPlayer, PlayerError
 from app.music.provider import MusicProvider
-from app.schemas import PlaybackStateDTO, TrackDTO
+from app.schemas import MusicRequestKind, PlaybackStateDTO, TrackDTO
 
 
 class _ArtistValidation(Enum):
@@ -51,7 +51,13 @@ class PlayResult:
 
 
 class MusicService:
-    """In-memory per-session playback state + orchestration over provider/player."""
+    """Global single-player state + orchestration over provider/player.
+
+    The application owns one mpv process, so playback state must have the
+    same scope. ``session_id`` remains on public methods for the caller API
+    and for session-scoped context maintained by the orchestrator, but it
+    must not create a second, stale view of the physical player.
+    """
 
     def __init__(
         self,
@@ -62,29 +68,23 @@ class MusicService:
         self._provider = provider
         self._player = player
         self._default_volume = max(0, min(100, default_volume))
-        self._states: dict[str, SessionMusicState] = {}
-        self._locks: dict[str, asyncio.Lock] = {}
-        self._states_lock = asyncio.Lock()
+        self._state = SessionMusicState(volume=self._default_volume)
+        self._state_lock = asyncio.Lock()
         # Tracks temporarily paused by voice_cli while it announces a newly
         # started song. This is separate from a user-visible pause: it is
         # never persisted or returned as a PlayResult.
-        self._voice_reply_pauses: dict[str, str] = {}
+        self._voice_reply_pause_track_id: str | None = None
 
     @property
     def provider_name(self) -> str:
         return self._provider.name
 
     async def _state_for(self, session_id: str) -> tuple[SessionMusicState, asyncio.Lock]:
-        async with self._states_lock:
-            state = self._states.get(session_id)
-            lock = self._locks.get(session_id)
-            if state is None:
-                state = SessionMusicState(volume=self._default_volume)
-                self._states[session_id] = state
-            if lock is None:
-                lock = asyncio.Lock()
-                self._locks[session_id] = lock
-            return state, lock
+        # There is one local audio output and one MpvPlayer instance. Do not
+        # keep session-local state that could claim a different track is
+        # playing after another session has taken control.
+        del session_id
+        return self._state, self._state_lock
 
     async def _refresh_runtime_status(self, state: SessionMusicState) -> None:
         """Synchronise ``state.status`` with the actual player runtime.
@@ -139,6 +139,81 @@ class MusicService:
                 playback=self.snapshot(state),
                 tracks=tracks,
             )
+
+    async def search_catalog_playable(self, query: str, limit: int = 10) -> list[TrackDTO]:
+        """Return URL-verified catalog matches without changing playback state.
+
+        This is the read-only boundary used by model-assisted catalog search.
+        The caller may expose only opaque references and display metadata to a
+        model; playable URLs never leave this service.
+        """
+        try:
+            matches = await self._provider.search(query, limit=max(1, min(limit, 20)))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("provider.search failed during catalog search: %s", exc)
+            return []
+
+        playable: list[TrackDTO] = []
+        seen_ids: set[str] = set()
+        for track in matches:
+            if not track.id or track.id in seen_ids:
+                continue
+            seen_ids.add(track.id)
+            url = track.playable_url
+            if not url:
+                try:
+                    url = await self._provider.get_playable_url(track.id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("provider.get_playable_url failed in catalog search: %s", exc)
+                    continue
+            if url:
+                playable.append(track.model_copy(update={"playable_url": url}))
+        logger.info(
+            "Catalog search completed: source=search metadata_matches=%d "
+            "playable_candidates=%d",
+            len(matches),
+            len(playable),
+        )
+        return playable
+
+    async def browse_catalog_playable(
+        self, category: str, limit: int = 10
+    ) -> list[TrackDTO]:
+        """Return URL-verified tracks from a curated catalog category.
+
+        Scene language such as "安静一点" is not a song-title query.  This
+        read-only lookup deliberately uses the provider's playlist/chart path
+        and leaves the global player state untouched.
+        """
+        if limit <= 0:
+            return []
+        try:
+            candidates = await self._provider.recommendation_candidates(
+                category, limit=max(12, min(limit * 4, 50))
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("provider catalog browse failed: %s", exc)
+            return []
+
+        unique: list[TrackDTO] = []
+        seen_ids: set[str] = set()
+        for track in candidates:
+            if not track.id or track.id in seen_ids:
+                continue
+            seen_ids.add(track.id)
+            unique.append(track)
+
+        checked = await asyncio.gather(
+            *(self._with_playable_url(track) for track in unique[:12])
+        )
+        playable = [track for track in checked if track is not None][:limit]
+        logger.info(
+            "Catalog search completed: source=browse metadata_matches=%d "
+            "playable_candidates=%d",
+            len(candidates),
+            len(playable),
+        )
+        return playable
 
     async def resolve_recommendation_tracks(
         self, candidates: list[tuple[str, str | None]], *, limit: int = 5
@@ -448,12 +523,13 @@ class MusicService:
         index: int | None = None,
         artist: str | None = None,
         track_name: str | None = None,
+        request_kind: MusicRequestKind | None = None,
+        exclude_current: bool = False,
+        excluded_track_ids: set[str] | None = None,
     ) -> PlayResult:
-        # ``strict_candidate_*`` are the *Router's* guess at the
-        # artist/track split — they are not yet validated. The music
-        # service decides whether to enter strict mode based on
-        # whether the candidate artist is a *real* artist in the
-        # upstream search results.
+        # Tool-provided artist/title slots are still only candidates. The
+        # music service decides whether to enter strict mode after validating
+        # that the artist exists in the upstream structured results.
         strict_candidate_artist = (
             artist.strip() if artist and artist.strip() else None
         )
@@ -500,7 +576,7 @@ class MusicService:
                 return await self._play_track(
                     state,
                     chosen,
-                    rebuild_queue=True,
+                    append_to_queue=True,
                     strict_label=(
                         (strict_artist, strict_track)
                         if strict_artist and strict_track
@@ -530,6 +606,11 @@ class MusicService:
                         )
 
                 if not tracks:
+                    if request_kind is MusicRequestKind.ARTIST_PLAY:
+                        return PlayResult(
+                            reply=f"没有找到{query}的可播放歌曲。",
+                            playback=self.snapshot(state),
+                        )
                     return PlayResult(
                         reply=f"没有找到与「{query}」相关的歌曲。",
                         playback=self.snapshot(state),
@@ -606,7 +687,7 @@ class MusicService:
                         return await self._play_track(
                             state,
                             match,
-                            rebuild_queue=True,
+                            append_to_queue=True,
                             strict_label=(strict_artist, strict_track),
                         )
                     # INVALID: the candidate is not a real artist.
@@ -616,11 +697,39 @@ class MusicService:
                     strict_artist = None
                     strict_track = None
 
-                # 2e) Non-strict path (no strict candidate, or the
-                # candidate was INVALID). Full-query exact-name match
-                # takes priority, then first hit. ``state.search_results``
-                # is always cached so "播放第二首" works.
-                state.search_results = tracks
+                if request_kind is MusicRequestKind.ARTIST_PLAY:
+                    excluded_ids = set(excluded_track_ids or ())
+                    if exclude_current and state.queue_index is not None:
+                        excluded_ids.add(state.queue[state.queue_index].id)
+                    artist_match = next(
+                        (
+                            track
+                            for track in tracks
+                            if any(
+                                candidate.strip().casefold() == query.strip().casefold()
+                                for candidate in track.artists
+                            )
+                            and track.id not in excluded_ids
+                        ),
+                        None,
+                    )
+                    if artist_match is None:
+                        if exclude_current:
+                            return PlayResult(
+                                reply=f"没有找到{query}的其他可播放歌曲。",
+                                playback=self.snapshot(state),
+                            )
+                        return PlayResult(
+                            reply=f"没有找到{query}的可播放歌曲。",
+                            playback=self.snapshot(state),
+                        )
+                    state.search_results = tracks
+                    logger.info("direct play selected request_kind=artist_play")
+                    return await self._play_track(state, artist_match, append_to_queue=True)
+
+                # For a title request, only an exact normalized title can
+                # authorise playback. A model-selected title must not fall
+                # through to an artist match or an upstream raw result.
                 full_name_match = next(
                     (
                         t for t in tracks
@@ -629,9 +738,43 @@ class MusicService:
                     ),
                     None,
                 )
+                if full_name_match is not None:
+                    state.search_results = tracks
+                    logger.info("direct play selected exact_title match")
+                    return await self._play_track(state, full_name_match, append_to_queue=True)
+                if request_kind is MusicRequestKind.TITLE_PLAY:
+                    state.search_results = tracks
+                    return PlayResult(
+                        reply=f"没有找到可播放的《{query}》。",
+                        playback=self.snapshot(state),
+                    )
 
-                chosen = full_name_match or tracks[0]
-                return await self._play_track(state, chosen, rebuild_queue=True)
+                # 2f) Non-strict path (no strict candidate). Never turn an
+                # arbitrary raw upstream result into a user-authorised action.
+                # Prefer an exact title, then an exact artist for
+                # "播放周杰伦" style artist playback. ``state.search_results``
+                # is cached so "播放第二首" still works after an explicit
+                # search.
+                state.search_results = tracks
+                wanted_artist = query.strip().casefold()
+                artist_match = next(
+                    (
+                        track
+                        for track in tracks
+                        if any(
+                            artist.strip().casefold() == wanted_artist
+                            for artist in track.artists
+                        )
+                    ),
+                    None,
+                )
+                if artist_match is not None:
+                    logger.info("direct play selected exact_artist match")
+                    return await self._play_track(state, artist_match, append_to_queue=True)
+                return PlayResult(
+                    reply=f"没有找到可播放的《{query}》。",
+                    playback=self.snapshot(state),
+                )
 
             # 3) no query, no index: resume paused or replay current queue item
             if state.status == STATUS_PAUSED and state.queue and state.queue_index is not None:
@@ -646,7 +789,9 @@ class MusicService:
                 )
 
             if state.queue and state.queue_index is not None:
-                return await self._play_track(state, state.queue[state.queue_index], rebuild_queue=False)
+                return await self._play_track(
+                    state, state.queue[state.queue_index], append_to_queue=False
+                )
 
             return PlayResult(
                 reply="请先告诉我你想听什么，比如「搜索周杰伦」或「播放晴天」。",
@@ -658,7 +803,7 @@ class MusicService:
         state, lock = await self._state_for(session_id)
         async with lock:
             state.search_results = [track]
-            return await self._play_track(state, track, rebuild_queue=True)
+            return await self._play_track(state, track, append_to_queue=True)
 
     async def pause_for_voice_reply(self, session_id: str) -> bool:
         """Temporarily pause a just-started track while voice TTS speaks.
@@ -680,7 +825,7 @@ class MusicService:
                 logger.debug("could not pause music for voice reply: %s", exc)
                 return False
             state.status = STATUS_PAUSED
-            self._voice_reply_pauses[session_id] = track.id
+            self._voice_reply_pause_track_id = track.id
             return True
 
     async def resume_after_voice_reply(self, session_id: str) -> bool:
@@ -692,7 +837,8 @@ class MusicService:
         """
         state, lock = await self._state_for(session_id)
         async with lock:
-            paused_track_id = self._voice_reply_pauses.pop(session_id, None)
+            paused_track_id = self._voice_reply_pause_track_id
+            self._voice_reply_pause_track_id = None
             if paused_track_id is None or state.queue_index is None:
                 return False
             current = state.queue[state.queue_index]
@@ -762,7 +908,9 @@ class MusicService:
                     playback=self.snapshot(state),
                 )
             state.queue_index += 1
-            return await self._play_track(state, state.queue[state.queue_index], rebuild_queue=False)
+            return await self._play_track(
+                state, state.queue[state.queue_index], append_to_queue=False
+            )
 
     async def previous(self, session_id: str) -> PlayResult:
         state, lock = await self._state_for(session_id)
@@ -778,7 +926,9 @@ class MusicService:
                     playback=self.snapshot(state),
                 )
             state.queue_index -= 1
-            return await self._play_track(state, state.queue[state.queue_index], rebuild_queue=False)
+            return await self._play_track(
+                state, state.queue[state.queue_index], append_to_queue=False
+            )
 
     async def set_volume(self, session_id: str, volume: int) -> PlayResult:
         volume = max(0, min(100, int(volume)))
@@ -860,7 +1010,7 @@ class MusicService:
         state: SessionMusicState,
         track: TrackDTO,
         *,
-        rebuild_queue: bool,
+        append_to_queue: bool,
         strict_label: tuple[str, str] | None = None,
     ) -> PlayResult:
         url = track.playable_url
@@ -890,32 +1040,6 @@ class MusicService:
                 reply = f"「{track.name}」当前不可播放。"
             return PlayResult(reply=reply, playback=self.snapshot(state))
 
-        if rebuild_queue:
-            # Default: queue mirrors the upstream search results (so
-            # "播放第二首" picks the right one). For strict-mode plays
-            # the caller rebuilds the queue via ``state.search_results``
-            # before ``_play_track`` is invoked, so the matched track
-            # already lives at ``queue_index``.
-            queue = list(state.search_results) if state.search_results else [track]
-            try:
-                idx = next(i for i, t in enumerate(queue) if t.id == track.id)
-            except StopIteration:
-                # Strict mode prepended the matched track and appended
-                # the rest of the search results without it.
-                queue = [track] + [
-                    t for t in (state.search_results or [])
-                    if t.id != track.id
-                ]
-                idx = 0
-            state.queue = queue
-            state.queue_index = idx
-        else:
-            if state.queue_index is None or not state.queue:
-                state.queue = [track]
-                state.queue_index = 0
-            elif state.queue_index >= len(state.queue):
-                state.queue_index = len(state.queue) - 1
-
         try:
             await self._player.play(url, state.volume)
         except PlayerError as exc:
@@ -926,6 +1050,22 @@ class MusicService:
                 reply="本地播放器启动失败，请确认已安装 mpv。",
                 playback=self.snapshot(state),
             )
+        if append_to_queue:
+            # The active queue is a global playback timeline, not a search
+            # result list. A newly requested track after going backwards
+            # starts a new branch and discards future entries. This happens
+            # only after the player accepted the track.
+            if state.queue_index is not None:
+                state.queue = state.queue[: state.queue_index + 1]
+            else:
+                state.queue = []
+            state.queue.append(track)
+            state.queue_index = len(state.queue) - 1
+        elif state.queue_index is None or not state.queue:
+            state.queue = [track]
+            state.queue_index = 0
+        elif state.queue_index >= len(state.queue):
+            state.queue_index = len(state.queue) - 1
         state.status = STATUS_PLAYING
         return PlayResult(
             reply=f"正在播放：{self._track_label(track)}",

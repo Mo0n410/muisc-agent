@@ -102,6 +102,7 @@ async def test_search_returns_normalized_tracks(provider: ApiEnhancedMusicProvid
     assert first.source == "api_enhanced"
     assert first.playable_url is None
     assert first.extra.get("fee") == 1
+    assert route.calls[0].request.headers["x-apicache-bypass"] == "1"
 
 
 @pytest.mark.asyncio

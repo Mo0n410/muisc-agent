@@ -537,7 +537,7 @@ def test_play_with_ordinal(
     assert intent.query is None
 
 
-# ----------------------------------- artist / track split (Phase 2 batch 3)
+# ----------------------------------- content resolution belongs to model tools
 
 
 @pytest.mark.parametrize(
@@ -551,15 +551,13 @@ def test_play_with_ordinal(
         ("播放刀郎的西海情歌", "刀郎", "西海情歌"),
     ],
 )
-def test_play_splits_artist_and_track(
+def test_play_keeps_artist_and_track_text_for_model_resolution(
     router: IntentRouter, text: str, expected_artist: str, expected_track: str
 ) -> None:
     intent = router.route(text)
     assert intent.type == IntentType.PLAY, intent
-    assert intent.artist == expected_artist, intent
-    assert intent.track_name == expected_track, intent
-    # The original query is preserved so the music provider can still
-    # search against the full string.
+    assert intent.artist is None
+    assert intent.track_name is None
     assert intent.query is not None and expected_artist in intent.query
     assert intent.query is not None and expected_track in intent.query
 
@@ -594,6 +592,27 @@ def test_play_does_not_split_when_no_clear_artist_track(
     assert intent.type == IntentType.PLAY, intent
     assert intent.artist is None, (text, intent)
     assert intent.track_name is None, (text, intent)
+
+
+@pytest.mark.parametrize(
+    "text,expected_query,expected_artist",
+    [
+        ("播放周杰伦的歌", "周杰伦的歌", "周杰伦"),
+        ("放一首周杰伦的歌曲", "周杰伦的歌曲", "周杰伦"),
+        ("放一首周杰伦的歌。😔", "周杰伦的歌", "周杰伦"),
+    ],
+)
+def test_play_keeps_generic_artist_phrase_for_model_resolution(
+    router: IntentRouter, text: str, expected_query: str, expected_artist: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, intent
+    if text.endswith("。😔"):
+        assert intent.query == expected_query + "。😔"
+    else:
+        assert intent.query == expected_query
+    assert intent.artist is None
+    assert intent.track_name is None
 
 
 @pytest.mark.parametrize(
@@ -721,32 +740,31 @@ def test_lai_false_positives_stay_chat(router: IntentRouter, text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
+    "text,expected_query",
     [
-        # "放" is only a play command when followed by an ordinal, a
-        # quantifier, or a bridge space. Bare "放 + ordinary word"
-        # must NOT trigger PLAY (it would false-positive on 放心, 放假,
-        # 放弃, 放大, 放学, …).
-        "放学了吗",
-        "放心吧",
-        "放假去哪",
-        "放弃这个想法",
-        "放大一点",
+        # A weak "放" is a model-resolved candidate only. It must not
+        # start audio locally, but this envelope lets the model distinguish
+        # song titles such as "屋顶" from ordinary words like "放假".
+        ("放屋顶", "屋顶"),
+        ("放学了吗", "学了吗"),
+        ("放心吧", "心吧"),
+        ("放假去哪", "假去哪"),
+        ("放弃这个想法", "弃这个想法"),
+        ("放大一点", "大一点"),
     ],
 )
-def test_fang_false_positives_stay_chat(router: IntentRouter, text: str) -> None:
+def test_fang_without_separator_is_model_resolved_candidate(
+    router: IntentRouter, text: str, expected_query: str
+) -> None:
     intent = router.route(text)
-    assert intent.type == IntentType.CHAT, (text, intent)
-    assert intent.query is None
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query
     assert intent.index is None
 
 
 @pytest.mark.parametrize(
     "text,expected_query",
     [
-        # Bridge space is the only allowed connector when there is no
-        # quantifier. "放晴天" alone is deliberately rejected to keep
-        # words like 放心/放假 safe.
         ("放 晴天", "晴天"),
         ("给我放晴天", "晴天"),
         ("帮我放晴天", "晴天"),

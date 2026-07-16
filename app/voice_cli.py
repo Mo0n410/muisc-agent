@@ -30,6 +30,7 @@ import asyncio
 import logging
 import re
 import time
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
 from itertools import chain
@@ -99,6 +100,7 @@ PRE_RECORD_DELAY_SECONDS: float = 0.0
 _CN_PUNCT_RUN = re.compile(r"[。！？]+\s*$")
 _ASCII_DOTS_RUN = re.compile(r"\.{2,}\s*$")
 _ASCII_DOT_END = re.compile(r"(?<![A-Za-z0-9])\.\s*$")
+_EMOJI_FORMAT_CHARS = {"\u200d", "\ufe0e", "\ufe0f", "\u20e3"}
 
 # These corrections are deliberately narrow and are only applied to
 # microphone transcripts. They cover confirmed SenseVoice homophone errors
@@ -274,18 +276,32 @@ def _format_error(exc: VoiceError) -> tuple[str, int]:
 # ---------------------------------------------------------------- transcript
 
 
+def _strip_asr_emoji(text: str) -> str:
+    """Remove emoji-like ASR artefacts while preserving ordinary text."""
+    if not isinstance(text, str):
+        return ""
+    return "".join(
+        char
+        for char in text
+        if unicodedata.category(char) != "So"
+        and char not in _EMOJI_FORMAT_CHARS
+        and not "\U0001F3FB" <= char <= "\U0001F3FF"
+    )
+
+
 def _normalize_transcript(text: str) -> str:
     """Lightly clean a transcript before handing it to the orchestrator.
 
     Rules (applied in order; each step only touches the very end of
     the string):
 
-    1. ``str.strip()`` removes surrounding whitespace.
-    2. A trailing run of Chinese / full-width punctuation
+    1. Emoji-like ASR artefacts are removed everywhere in the transcript.
+    2. ``str.strip()`` removes surrounding whitespace.
+    3. A trailing run of Chinese / full-width punctuation
        (``。！？``) is stripped.
-    3. A trailing run of two or more ASCII dots (``..`` / ``...``) is
+    4. A trailing run of two or more ASCII dots (``..`` / ``...``) is
        stripped — SenseVoice's trailing-dot artefact.
-    4. A single trailing ASCII dot is stripped only when the
+    5. A single trailing ASCII dot is stripped only when the
        previous character is **not** an ASCII letter or digit. This
        protects abbreviations like ``"A.I."`` while still cleaning up
        stray Chinese sentences such as ``"你好."``.
@@ -295,7 +311,7 @@ def _normalize_transcript(text: str) -> str:
     """
     if not isinstance(text, str):
         return ""
-    cleaned = text.strip()
+    cleaned = _strip_asr_emoji(text).strip()
     # Strip the CJK end-of-sentence punctuation run (1+ chars).
     cleaned = _CN_PUNCT_RUN.sub("", cleaned)
     # Strip ``...`` (2+ ASCII dots).
@@ -312,6 +328,16 @@ def _normalize_transcript(text: str) -> str:
 
 def _correct_voice_transcript(text: str) -> str:
     """Apply only explicit, high-confidence ASR corrections to voice input."""
+    # SenseVoice occasionally doubles the leading command syllable. Restrict
+    # this correction to an unambiguous music-command shape so titles such as
+    # "放放假" remain literal text.
+    duplicated_play = re.fullmatch(
+        r"放{2,}((?:一|1)?首(?:他|她|它)(?:的)?.+)", text
+    )
+    if duplicated_play is not None:
+        corrected = "放" + duplicated_play.group(1)
+        logger.info("voice transcript corrected: %r -> %r", text, corrected)
+        return corrected
     for pattern, replacement in _VOICE_HIGH_CONFIDENCE_CORRECTIONS:
         if pattern.fullmatch(text):
             logger.info("voice transcript corrected: %r -> %r", text, replacement)
@@ -350,7 +376,7 @@ async def _run_once(settings: Settings) -> int:
     capture_seconds, recognition_seconds = _pipeline_stage_timings(
         pipeline, fallback_total_seconds=capture_elapsed
     )
-    print(f"识别结果：{result.text}")
+    print(f"识别结果：{_strip_asr_emoji(result.text)}")
     print(
         f"capture_sample_rate={settings.voice_capture_sample_rate} "
         f"asr_sample_rate={settings.voice_asr_sample_rate} "
@@ -651,11 +677,12 @@ async def _continuous_turn(
     capture_seconds, recognition_seconds = _pipeline_stage_timings(
         pipeline, fallback_total_seconds=capture_elapsed
     )
-    normalized = _correct_voice_transcript(_normalize_transcript(result.text))
+    transcript = _strip_asr_emoji(result.text)
+    normalized = _correct_voice_transcript(_normalize_transcript(transcript))
     if not normalized:
         return False
 
-    print(f"识别结果：{result.text}")
+    print(f"识别结果：{transcript}")
     await _handle_assistant_text(
         runtime,
         settings,
@@ -812,8 +839,9 @@ async def _assistant_turn(
     capture_seconds, recognition_seconds = _pipeline_stage_timings(
         pipeline, fallback_total_seconds=capture_elapsed
     )
-    print(f"识别结果：{result.text}")
-    normalized = _correct_voice_transcript(_normalize_transcript(result.text))
+    transcript = _strip_asr_emoji(result.text)
+    print(f"识别结果：{transcript}")
+    normalized = _correct_voice_transcript(_normalize_transcript(transcript))
     if not normalized:
         print("没有识别到有效文字。")
         return
@@ -1092,11 +1120,33 @@ async def _speak_reply(
 # ---------------------------------------------------------------- main
 
 
+def _enable_orchestrator_turn_logs() -> None:
+    """Show safe per-turn orchestration and catalog INFO logs in voice modes.
+
+    The CLI intentionally leaves the root logger quiet, so ASR and HTTP
+    libraries do not flood the terminal. Attach a dedicated handler instead
+    of changing the root level; neither scoped logger emits user text or
+    secrets in these INFO diagnostics.
+    """
+    for name in ("app.orchestrator", "app.music.service"):
+        scoped_logger = logging.getLogger(name)
+        if any(
+            getattr(handler, "_music_agent_turn_log", False)
+            for handler in scoped_logger.handlers
+        ):
+            continue
+        handler = logging.StreamHandler()
+        handler._music_agent_turn_log = True  # type: ignore[attr-defined]
+        handler.setLevel(logging.INFO)
+        handler.setFormatter(logging.Formatter("日志> %(message)s"))
+        scoped_logger.addHandler(handler)
+        scoped_logger.setLevel(logging.INFO)
+        scoped_logger.propagate = False
+
+
 def main(argv: list[str] | None = None) -> int:
-    # See the catch-all at the bottom — we only ever log at DEBUG,
-    # never use ``logger.exception``, and only ``print()`` the user
-    # message. ``logging.lastResort`` is the implicit handler that
-    # sends WARNING+ to stderr; DEBUG is silent by default.
+    # The root logger remains quiet so audio dependencies do not flood the
+    # terminal. Voice modes selectively enable safe turn and catalog traces.
     parser = _build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -1107,6 +1157,9 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as exc:  # noqa: BLE001
         print(f"配置错误：{exc}")
         return EXIT_CONFIG
+
+    if args.assistant or args.continuous:
+        _enable_orchestrator_turn_logs()
 
     if args.once:
         try:

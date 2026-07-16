@@ -8,6 +8,7 @@ sounddevice / scipy / funasr / torch.
 
 from __future__ import annotations
 
+import logging
 import sys
 from unittest.mock import MagicMock
 
@@ -33,6 +34,28 @@ EXIT_RUNTIME = 6
 
 
 main = _voice_cli.main
+
+
+def test_voice_modes_enable_one_scoped_orchestrator_info_handler() -> None:
+    orchestrator_logger = logging.getLogger("app.orchestrator")
+    prior_handlers = list(orchestrator_logger.handlers)
+    prior_level = orchestrator_logger.level
+    prior_propagate = orchestrator_logger.propagate
+    try:
+        _voice_cli._enable_orchestrator_turn_logs()
+        _voice_cli._enable_orchestrator_turn_logs()
+        turn_handlers = [
+            handler
+            for handler in orchestrator_logger.handlers
+            if getattr(handler, "_music_agent_turn_log", False)
+        ]
+        assert len(turn_handlers) == 1
+        assert turn_handlers[0].level == logging.INFO
+        assert orchestrator_logger.propagate is False
+    finally:
+        orchestrator_logger.handlers = prior_handlers
+        orchestrator_logger.setLevel(prior_level)
+        orchestrator_logger.propagate = prior_propagate
 
 
 def _install_fake_voice_modules(monkeypatch: pytest.MonkeyPatch) -> dict[str, MagicMock]:

@@ -25,6 +25,14 @@ class IntentType(StrEnum):
     UNKNOWN = "unknown"
 
 
+class MusicRequestKind(StrEnum):
+    """Explicit local execution modes for model-resolved music content."""
+
+    TITLE_PLAY = "title_play"
+    ARTIST_PLAY = "artist_play"
+    ARTIST_TITLE_PLAY = "artist_title_play"
+
+
 class Intent(BaseModel):
     type: IntentType
     query: str | None = None

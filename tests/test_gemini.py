@@ -14,7 +14,7 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from app.llm.base import LLMError
-from app.llm.gemini import SYSTEM_PROMPT, GeminiChatLLM
+from app.llm.gemini import MUSIC_TOOL_PROMPT, SYSTEM_PROMPT, GeminiChatLLM
 
 
 def _make_response(text: str | None = None) -> MagicMock:
@@ -56,6 +56,11 @@ def test_system_prompt_keeps_general_assistant_questions_out_of_recommendations(
     assert "高置信还原实际意图" in SYSTEM_PROMPT
     assert "不要推荐歌曲" in SYSTEM_PROMPT
     assert "50 个汉字以内" in SYSTEM_PROMPT
+    assert "当本轮没有声明工具时" in SYSTEM_PROMPT
+    assert "复杂推荐、场景播放或歌曲指代应优先请求工具" in SYSTEM_PROMPT
+    assert "active_request_scope.kind 是 artist 或 artist_title" in MUSIC_TOOL_PROMPT
+    assert "exclude_current=true" in MUSIC_TOOL_PROMPT
+    assert "外部程序会直接播放它" not in SYSTEM_PROMPT
 
 
 @pytest.mark.asyncio
@@ -334,3 +339,47 @@ async def test_generate_content_awaited_exactly_once_with_config() -> None:
     assert text == "ok"
     assert generate.await_count == 1
     assert generate.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_music_tool_call_uses_declared_tools_and_returns_structured_request() -> None:
+    llm = GeminiChatLLM(api_key="k", model="gemini-3.5-flash")
+    response = _make_response()
+    call = MagicMock()
+    call.name = "adjust_volume"
+    call.args = {"direction": "down"}
+    response.function_calls = [call]
+    generate = _wire_client(llm, response=response)
+
+    result = await llm.music_tool_call(
+        user_text="把声音调到刚好能听见",
+        history=[],
+        preferences=[],
+        playback={"status": "playing", "volume": 60, "current_track": None},
+    )
+
+    assert result.text is None
+    assert result.tool_call is not None
+    assert result.tool_call.name == "adjust_volume"
+    assert result.tool_call.arguments == {"direction": "down"}
+    cfg = generate.call_args.kwargs["config"]
+    assert cfg.temperature == 0.2
+    assert cfg.tools is not None
+    tool_names = [declaration.name for declaration in cfg.tools[0].function_declarations]
+    assert tool_names == [
+        "control_playback",
+        "adjust_volume",
+        "play_song",
+        "play_artist",
+        "search_catalog",
+        "browse_catalog",
+        "select_catalog_tracks",
+        "play_catalog_track",
+        "recommend_and_play",
+    ]
+    artist_declaration = next(
+        declaration
+        for declaration in cfg.tools[0].function_declarations
+        if declaration.name == "play_artist"
+    )
+    assert "exclude_current" in artist_declaration.parameters_json_schema["properties"]
