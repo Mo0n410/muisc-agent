@@ -283,6 +283,7 @@ def test_playback_history_is_user_and_session_scoped(temp_db_path: Path) -> None
     assert repo.recent_for_user("u1")[0]["track_name"] == "晴天"
     assert repo.recent_for_user("u1", session_id="s2") == []
     assert repo.recent_for_user("u2")[0]["session_id"] == "s2"
+    assert repo.recent_tracks_for_user("u1", session_id="s1") == [track]
 
 
 def test_listening_stats_uses_actual_plays_and_is_user_scoped(temp_db_path: Path) -> None:

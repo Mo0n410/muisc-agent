@@ -118,14 +118,14 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
   不能放大尚未确认的背景声；
 - 录音目录可同时保留 `input-*.wav` 原始片段和 `processed-*.wav` 处理后片段，用于本地校准，均不上传；
 - 不引入声纹验证：蓝牙耳机近讲、3 秒窗口与严格端点可压低误触发，但无法可靠排除贴近麦克风的其他人声；
-- 已验证上游 `webrtc-audio-processing` Python 包不能在 Apple Silicon/macOS + Python 3.14 构建（旧 Linux
-  编译参数），当前不可称为已启用；不得将它加入依赖或静默回退。未来切换原生 WebRTC 绑定时应保留
-  `app.voice.preprocessor` 接口并补充真实设备听感测试。
+- 旧上游 `webrtc-audio-processing` 仍不可用；连续模式改用已在 Apple Silicon/macOS 的 Python 3.11/3.14
+  构建验证的 `aec-audio-processing==1.0.1`，并保留本地预处理接口与真实设备听感测试要求。
 
 当前重点：
 
 - 生产 TTS 使用 MiniMax China `https://api.minimaxi.com/v1/t2a_v2`；
-- 使用 `stream=true` 的单声道 `int16` PCM，声卡输出采样率必须等于 `MINIMAX_TTS_SAMPLE_RATE`；
+- 使用 `stream=true` 的单声道 `int16` PCM；`--assistant` 直接按 `MINIMAX_TTS_SAMPLE_RATE` 输出，
+  `--continuous` 重采样到 `VOICE_AEC_SAMPLE_RATE` 后进入统一 mixer；
 - 本地 `.env` 必须提供 `MINIMAX_API_KEY`、`MINIMAX_TTS_MODEL` 和 MiniMax 控制台选定的
   `MINIMAX_TTS_VOICE_ID`；全程只使用一个能自然处理中英混读的音色；
 - 不保留本地模型回退：服务失败时保留文字回复、跳过播报、恢复音乐状态并继续下一轮；
@@ -291,8 +291,8 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
   `user_id/session_id` 下共用会话上下文、待确认歌曲、偏好和播放历史。只有语音路径额外受到
   endpointing、VAD、ASR 与识别文本清洗影响，因此应使用同一用户和 session 的键入文本作为业务逻辑对照。
 
-阶段四已提供 `--continuous` 的无唤醒词半双工监听首版：启动完成后按一次空回车，首轮提示音后自动持续执行
-“监听一句 -> 端点/VAD/ASR -> 业务处理 -> 完整 TTS 播报 -> 自动重听”。播报中不监听、不支持打断；启动后只能以
+阶段四已提供 `--continuous` 的无唤醒词持续监听与播报打断：启动完成后按一次空回车，首轮提示音后自动持续执行
+“监听一句 -> 端点/VAD/ASR -> 业务处理 -> TTS 播报（可打断）-> 自动重听”。播报首包到达后并发运行 AEC 监听；启动后只能以
 `Ctrl+C` 退出，不接受键入文本或 `/new`、`/state`、`/quit`。从未检测到开口的超时会静默重试，既不调用
 ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近讲起始与最小有效语音门：默认均为 `150ms`、绝对 RMS
 阈值 `0.018`、自适应噪声门 `3.5x`，由 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、
@@ -301,11 +301,18 @@ ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近�
 `--assistant` 的 `VOICE_ENDPOINT_*` 参数。仅调试校准时可设
 `VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true`，保存被该门拒绝的输入/处理后 WAV，并在终端输出输入 WAV 路径和拒绝原因；默认关闭以免环境候选积累文件。
 端点已确认用户开口后的 VAD/ASR 失败会保留诊断录音并显示一行错误后继续。麦克风设备或语音依赖错误则结束连续模式。
-当前目标设备为耳机输入和播放，不暂停音乐、未实现 AEC；扬声器外放必须等 AEC 接入和实际环境验收后再支持。
+连续模式使用统一 48kHz mixer 输出 MPV 音乐与 MiniMax TTS，同一混音帧送入 AEC。近讲门确认后清空 TTS、
+关闭当前 MiniMax 响应，并将同一录音作为下一轮；扬声器环境仍需人工校准 `VOICE_AEC_DELAY_MS`。
+为避免 CoreAudio 欠载和周期性重采样边界杂音，PortAudio 每次以 raw PCM 请求 50ms 输出，回调只进行一次队列读取和一次混音，
+内部仍生成五个 10ms AEC reference；
+音乐和 TTS 起播前各预缓冲 100ms，MiniMax PCM 的重采样状态跨流式分片连续保存。回调收到 xrun 状态时仍应填充当前块，
+不能再主动插入一整块静音。
 真实设备上若连续模式仍被环境声触发，优先提高 `VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD` 或
 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`；若近讲语音被拒绝，再逐步降低这些连续模式专用值。
 “放首歌 / 放一首歌 / 给我放首歌”直接走本地已验证的泛播放候选；“放首轻快点的歌”等明确风格
 条件复用条件播放链路，LLM 只能提出候选，本地验证后才会实际启动，不能按“轻快点的歌”曲名搜索。
+泛播放会合并进程内上下文与 SQLite 中同一用户、同一 Session 最近 20 首实际播放作为排除项，CLI 重启后也不会
+重新播放榜单第一首；SenseVoice 已确认的“播播放音乐”仅在语音转写清洗时归一为“播放音乐”。无条件“换一首”若模型已请求第二次曲库检索，本地必须直接选择未播放的已验证候选完成换歌，不得再等待第三次模型调用或以无效工具格式回复“没有理解”。
 
 ### 测试状态
 
@@ -313,7 +320,7 @@ ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近�
 
 - `tests/test_voice_tts.py` 通过；
 - `tests/test_voice_ducking.py` 通过；
-- 全量 532 个测试通过；
+- 2026-07-16 AEC/打断及统一输出抗杂音改造后全量测试通过；
 - `ruff check .` 零警告零错误；
 - Phase 1 文本闭环冒烟测试正常。
 
@@ -417,11 +424,11 @@ ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近�
 处理 TTS / ASR / 播放相关代码时必须特别注意：
 
 - sample rate 不能随意硬编码；
-- MiniMax PCM 播放必须使用 `MINIMAX_TTS_SAMPLE_RATE`、单声道、`int16` little-endian；
+- MiniMax 原始 PCM 使用 `MINIMAX_TTS_SAMPLE_RATE`、单声道、`int16` little-endian；连续模式进入 mixer 前按配置重采样；
 - 保存 WAV 时必须写入正确 sample rate；
 - TTS 诊断应能打印首包、播放和端到端时长，且不得记录 API key 或鉴权头；
 - 播报时 ducking 应降低音乐音量，结束后恢复；
-- 阶段四之前不强求 KWS、AEC、NS/AGC、打断。
+- 当前已实现 AEC 与打断；KWS、流式 ASR/Gemini 和更高级 NS/AGC 仍是后续能力。
 
 ## 常用命令
 

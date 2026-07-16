@@ -171,10 +171,19 @@ class MpvPlayer(AudioPlayer):
         mpv_binary: str = "mpv",
         idle_timeout_seconds: float = 30.0,
         socket_dir: Path | None = None,
+        pcm_output_path: Path | None = None,
+        pcm_sample_rate: int = 48000,
     ) -> None:
         self._mpv_binary = mpv_binary
         self._idle_timeout_seconds = idle_timeout_seconds
         self._socket_dir = Path(socket_dir) if socket_dir is not None else DEFAULT_SOCKET_DIR
+        # A voice-owned coordinator may supply a FIFO here. In that mode MPV
+        # still owns decoding and IPC, but does not bypass the coordinator's
+        # mixer through the system audio output.
+        self._pcm_output_path = Path(pcm_output_path) if pcm_output_path is not None else None
+        self._pcm_sample_rate = int(pcm_sample_rate)
+        if self._pcm_sample_rate <= 0:
+            raise ValueError("pcm_sample_rate must be > 0")
         # Reserve a prefix once so the first play() call doesn't recompute it.
         self._socket_prefix = f"ma-mpv-{os.getpid()}-{secrets.token_hex(4)}"
         # Length-validate BEFORE mkdir so we don't try to create a directory
@@ -345,8 +354,19 @@ class MpvPlayer(AudioPlayer):
             "--force-window=no",
             f"--volume={volume}",
             f"--input-ipc-server={socket_path}",
-            url,
         ]
+        if self._pcm_output_path is not None:
+            command.extend(
+                [
+                    "--ao=pcm",
+                    f"--ao-pcm-file={self._pcm_output_path}",
+                    "--ao-pcm-waveheader=no",
+                    f"--audio-samplerate={self._pcm_sample_rate}",
+                    "--audio-channels=stereo",
+                    "--audio-format=s16",
+                ]
+            )
+        command.append(url)
         logger.info("starting mpv: %s", command[0])
         process = await asyncio.create_subprocess_exec(
             *command,

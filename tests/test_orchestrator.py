@@ -162,6 +162,40 @@ async def test_catalog_selection_rejects_fabricated_or_duplicate_refs(
 
 
 @pytest.mark.asyncio
+async def test_bare_change_uses_local_catalog_fallback_after_second_retrieval(
+    temp_db_path: Path,
+) -> None:
+    """A bare change must not wait for a third model call after two lookups."""
+    db = Database(temp_db_path)
+    db.initialize()
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="play_song",
+                arguments={"query": "晴天", "track_name": "晴天"},
+            ),
+            MusicToolCall(name="browse_catalog", arguments={"category": "流行"}),
+            MusicToolCall(name="browse_catalog", arguments={"category": "流行"}),
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
+
+    await orch.handle("u1", "s1", "播放晴天")
+    changed = await orch.handle("u1", "s1", "换一首")
+
+    assert changed.intent.type == IntentType.PLAY
+    assert changed.playback.current_track is not None
+    assert changed.playback.current_track.name == "稻香"
+    assert changed.reply == "正在播放：稻香"
+    assert len(llm.tool_requests) == 3
+    assert [action[0] for action in player.actions] == ["play", "play"]
+
+
+@pytest.mark.asyncio
 async def test_pronoun_play_requires_a_strict_catalog_reference(temp_db_path: Path) -> None:
     db = Database(temp_db_path)
     db.initialize()
@@ -1460,6 +1494,37 @@ async def test_random_play_request_starts_a_verified_curated_track_locally(
     assert response.playback.current_track is not None
     assert response.playback.current_track.name == "随机候选"
     assert response.reply == "正在播放：随机候选"
+    assert any(action[0] == "play" for action in player.actions)
+    assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_random_play_excludes_persisted_session_history_after_restart(
+    temp_db_path: Path,
+) -> None:
+    """A restarted runtime must not replay the chart's first track for a Session."""
+    db = Database(temp_db_path)
+    db.initialize()
+    history = PlaybackHistoryRepository(db)
+    repeated = TrackDTO(id="repeat-1", name="榜单第一首", artists=["歌手甲"])
+    alternative = TrackDTO(id="new-2", name="榜单第二首", artists=["歌手乙"])
+    history.add("u1", "s1", repeated)
+
+    orch, player, llm = _build_orchestrator(db)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[repeated, alternative]
+    )
+    provider.get_playable_url = AsyncMock(  # type: ignore[method-assign]
+        return_value="http://example/audio.mp3"
+    )
+
+    response = await orch.handle("u1", "s1", "播放音乐")
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.id == "new-2"
+    assert response.reply == "正在播放：榜单第二首"
     assert any(action[0] == "play" for action in player.actions)
     assert llm.calls == []
 

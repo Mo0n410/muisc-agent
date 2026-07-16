@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -69,6 +69,11 @@ class Settings(BaseSettings):
     voice_continuous_endpoint_energy_threshold: float = Field(default=0.018, gt=0, le=1)
     voice_continuous_endpoint_noise_multiplier: float = Field(default=3.5, ge=1, le=20)
     voice_continuous_save_rejected_capture: bool = Field(default=False)
+    # Barge-in uses WebRTC AEC, which consumes fixed 10 ms PCM frames.  Keep
+    # the render and capture sides at a shared supported rate in continuous
+    # speaker mode; VAD/ASR still use ``voice_asr_sample_rate`` downstream.
+    voice_aec_sample_rate: int = Field(default=48000, gt=0)
+    voice_aec_delay_ms: int = Field(default=50, ge=0, le=500)
     # Lightweight local preprocessing runs before endpointing, VAD and ASR.
     # It is intentionally configurable for calibration with saved recordings.
     voice_noise_suppression: bool = Field(default=True)
@@ -106,6 +111,14 @@ class Settings(BaseSettings):
     # volume. The delay is taken inside ``finally`` so it also executes after
     # a TTS or playback failure.
     voice_bluetooth_restore_delay: float = Field(default=0.3, ge=0.0, le=5.0)
+
+    @field_validator("voice_aec_sample_rate")
+    @classmethod
+    def validate_voice_aec_sample_rate(cls, value: int) -> int:
+        supported = {8000, 16000, 32000, 48000}
+        if value not in supported:
+            raise ValueError("VOICE_AEC_SAMPLE_RATE 必须是 8000、16000、32000 或 48000")
+        return value
 
     def database_absolute_path(self) -> Path:
         path = Path(self.database_path)

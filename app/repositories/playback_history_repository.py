@@ -67,6 +67,30 @@ class PlaybackHistoryRepository:
             for row in rows
         ]
 
+    def recent_tracks_for_user(
+        self, user_id: str, *, session_id: str | None = None, limit: int = 20
+    ) -> list[TrackDTO]:
+        """Return persisted playback rows as track objects for local exclusion."""
+        return [
+            TrackDTO(
+                id=str(row["track_id"]),
+                name=str(row["track_name"]),
+                artists=list(row["artists"]),
+                album=str(row["album"]) if row["album"] is not None else None,
+                duration_ms=(
+                    int(row["duration_ms"])
+                    if row["duration_ms"] is not None
+                    else None
+                ),
+                source=str(row["source"]),
+            )
+            for row in self.recent_for_user(
+                user_id,
+                session_id=session_id,
+                limit=limit,
+            )
+        ]
+
     def listening_stats_for_user(
         self, user_id: str, *, limit: int = 3
     ) -> dict[str, object]:

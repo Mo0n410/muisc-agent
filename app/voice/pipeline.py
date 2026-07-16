@@ -16,9 +16,11 @@ import logging
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 import numpy as np
@@ -153,6 +155,8 @@ class VoicePipeline:
         endpoint_min_speech_seconds: float | None = None,
         endpoint_energy_threshold: float | None = None,
         endpoint_noise_multiplier: float | None = None,
+        on_endpoint_speech_started: Callable[[], None] | None = None,
+        endpoint_stop_event: Event | None = None,
     ) -> TranscriptionResult:
         if endpoint_start_speech_seconds is not None and endpoint_start_speech_seconds <= 0:
             raise ValueError("endpoint_start_speech_seconds must be > 0")
@@ -172,7 +176,7 @@ class VoicePipeline:
         try:
             endpoint_capture = getattr(self._recorder, "record_until_silence", None)
             if callable(endpoint_capture):
-                raw_buffer = await endpoint_capture(
+                endpoint_kwargs = dict(
                     max_duration_seconds=duration_seconds,
                     start_timeout_seconds=min(
                         self._endpoint_start_timeout_seconds, duration_seconds
@@ -197,6 +201,13 @@ class VoicePipeline:
                     chunk_ms=self._endpoint_chunk_ms,
                     preroll_ms=self._endpoint_preroll_ms,
                 )
+                # Preserve compatibility with existing recorder adapters:
+                # barge-in-only controls are absent unless actively requested.
+                if on_endpoint_speech_started is not None:
+                    endpoint_kwargs["on_speech_start"] = on_endpoint_speech_started
+                if endpoint_stop_event is not None:
+                    endpoint_kwargs["stop_event"] = endpoint_stop_event
+                raw_buffer = await endpoint_capture(**endpoint_kwargs)
                 self._last_endpoint_speech_detected = bool(
                     getattr(self._recorder, "last_endpoint_speech_detected", True)
                 )

@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
+from threading import Event
 from typing import Any, Protocol
 
 import numpy as np
@@ -53,6 +55,8 @@ class AudioRecorder(Protocol):
         noise_multiplier: float | None,
         chunk_ms: int,
         preroll_ms: int,
+        on_speech_start: Callable[[], None] | None = None,
+        stop_event: Event | None = None,
     ) -> AudioBuffer: ...
 
 
@@ -82,6 +86,8 @@ class SoundDeviceRecorder:
         highpass_hz: float = 0.0,
         agc_target_rms: float = 0.08,
         noise_multiplier: float = 3.0,
+        aec_processor: Any | None = None,
+        aec_reference_provider: Callable[[], bytes] | None = None,
     ) -> None:
         if sample_rate <= 0:
             raise ValueError(f"sample_rate must be > 0, got {sample_rate}")
@@ -101,6 +107,8 @@ class SoundDeviceRecorder:
         )
         self._last_raw_buffer: AudioBuffer | None = None
         self._last_endpoint_speech_detected = False
+        self._aec_processor = aec_processor
+        self._aec_reference_provider = aec_reference_provider
 
     @property
     def last_raw_buffer(self) -> AudioBuffer | None:
@@ -241,6 +249,8 @@ class SoundDeviceRecorder:
         noise_multiplier: float | None = None,
         chunk_ms: int,
         preroll_ms: int,
+        on_speech_start: Callable[[], None] | None = None,
+        stop_event: Event | None = None,
     ) -> AudioBuffer:
         """Capture one utterance using lightweight real-time endpointing.
 
@@ -270,6 +280,10 @@ class SoundDeviceRecorder:
 
         self._last_endpoint_speech_detected = False
         self._last_raw_buffer = None
+        reference_owner = getattr(self._aec_reference_provider, "__self__", None)
+        clear_reference = getattr(reference_owner, "clear_aec_reference", None)
+        if callable(clear_reference):
+            clear_reference()
         sd = _import_sounddevice()
         try:
             sd.check_input_settings(
@@ -322,6 +336,8 @@ class SoundDeviceRecorder:
                     device=self._device,
                 ) as stream:
                     while elapsed_frames < max_frames:
+                        if stop_event is not None and stop_event.is_set():
+                            break
                         frames_to_read = min(chunk_frames, max_frames - elapsed_frames)
                         block, overflowed = stream.read(frames_to_read)
                         if overflowed:
@@ -329,15 +345,18 @@ class SoundDeviceRecorder:
                         block = np.asarray(block)
                         if block.size == 0:
                             continue
-                        raw_block = block.copy()
+                        captured_raw_block = block.copy()
+                        endpoint_block = captured_raw_block
+                        if self._aec_processor is not None and self._aec_reference_provider is not None:
+                            endpoint_block = self._apply_aec(captured_raw_block)
                         # Before an utterance is confirmed, AGC must stay off:
                         # boosting an uncertain block could turn distant speech
                         # or room noise into a false start. Once the continuous
                         # speech gate opens, AGC can stabilise the user's voice.
                         processed_block = self._preprocessor.process(
-                            raw_block, apply_agc=started
+                            endpoint_block, apply_agc=started
                         )
-                        observed_raw_chunks.append(raw_block)
+                        observed_raw_chunks.append(captured_raw_block)
                         observed_processed_chunks.append(processed_block)
                         elapsed_frames += block.shape[0]
                         # Use the metric captured before AGC. The audio sent
@@ -353,11 +372,18 @@ class SoundDeviceRecorder:
                         if not started:
                             if is_speech:
                                 candidate_processed.append(processed_block)
-                                candidate_raw.append(raw_block)
+                                candidate_raw.append(captured_raw_block)
                                 candidate_frames += block.shape[0]
                                 if candidate_frames >= start_speech_frames:
                                     started = True
                                     self._last_endpoint_speech_detected = True
+                                    if on_speech_start is not None:
+                                        try:
+                                            on_speech_start()
+                                        except Exception as exc:  # noqa: BLE001
+                                            logger.warning(
+                                                "endpoint speech-start callback failed: %s", exc
+                                            )
                                     processed_chunks.extend(preroll_processed)
                                     raw_chunks.extend(preroll_raw)
                                     processed_chunks.extend(candidate_processed)
@@ -371,7 +397,7 @@ class SoundDeviceRecorder:
                                 candidate_raw.clear()
                                 candidate_frames = 0
                                 preroll_processed.append(processed_block)
-                                preroll_raw.append(raw_block)
+                                preroll_raw.append(captured_raw_block)
                                 retained_frames = sum(item.shape[0] for item in preroll_processed)
                                 while preroll_processed and retained_frames > preroll_frames:
                                     retained_frames -= preroll_processed.pop(0).shape[0]
@@ -379,7 +405,7 @@ class SoundDeviceRecorder:
                             continue
 
                         processed_chunks.append(processed_block)
-                        raw_chunks.append(raw_block)
+                        raw_chunks.append(captured_raw_block)
                         if is_speech:
                             speech_frames += block.shape[0]
                             continuation_speech_frames += block.shape[0]
@@ -418,6 +444,21 @@ class SoundDeviceRecorder:
             raise VoiceRecordingError(f"录音线程异常: {exc}") from exc
 
         return self._audio_buffer_from_raw(raw)
+
+    def _apply_aec(self, block: np.ndarray) -> np.ndarray:
+        if self._channels != 1:
+            raise VoiceRecordingError("AEC 仅支持单声道麦克风")
+        samples = np.asarray(block, dtype=np.float32).reshape(-1)
+        frame_samples = self._aec_processor.frame_samples
+        if samples.size % frame_samples:
+            raise VoiceRecordingError("AEC 输入必须对齐 10ms 帧")
+        output: list[np.ndarray] = []
+        for offset in range(0, samples.size, frame_samples):
+            frame = np.clip(samples[offset : offset + frame_samples], -1, 1)
+            microphone = np.rint(frame * 32767).astype("<i2").tobytes()
+            cleaned = self._aec_processor.process(microphone, self._aec_reference_provider())
+            output.append(np.frombuffer(cleaned, dtype="<i2").astype(np.float32) / 32768)
+        return np.concatenate(output).reshape(-1, 1)
 
     def _audio_buffer_from_raw(self, raw: np.ndarray) -> AudioBuffer:
         """Validate PortAudio data and convert it to an :class:`AudioBuffer."""

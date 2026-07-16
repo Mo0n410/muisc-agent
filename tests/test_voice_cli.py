@@ -123,6 +123,16 @@ def _patch_settings(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None
     app_config.reset_settings_cache()
 
 
+def test_settings_parses_aec_sample_rate_from_environment_string(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("VOICE_AEC_SAMPLE_RATE", "48000")
+
+    settings = Settings(_env_file=None)
+
+    assert settings.voice_aec_sample_rate == 48000
+
+
 def _make_capture_then_transcribe(side_effect_or_value):
     """Build an async capture_and_transcribe that returns / raises.
 

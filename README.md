@@ -243,22 +243,43 @@ python -m app.voice_cli --continuous
 该模式不使用唤醒词。模型和运行时初始化完成后，按一次空回车，助手播放一次开始提示音，随后持续执行：
 
 ```text
-监听一句 -> 自动端点结束 -> VAD / ASR -> Orchestrator -> 完整 TTS 播报 -> 自动重新监听
+监听一句 -> 自动端点结束 -> VAD / ASR -> Orchestrator -> TTS 播报（可打断）-> 自动重新监听
 ```
 
-- 首版为半双工：播报期间不监听，不支持语音打断；
+- 连续模式使用统一 48kHz mixer；MPV 音乐和 MiniMax TTS 的实际混音帧同时作为 WebRTC AEC reference；
+- 声卡以 50ms 块稳定输出，内部仍保持 10ms AEC 帧；音乐和 TTS 起播前各预缓冲 100ms，降低欠载和流式重采样边界杂音；
+- 播报首个 PCM 到达后并发监听；近讲门确认约 `150ms` 开口后清空 TTS 并关闭当前 MiniMax HTTP 流；
+- 被打断回复直接丢弃，同一段录音继续采集到静音，经 VAD/ASR 后作为下一轮输入；
 - 仅支持 `Ctrl+C` 退出；开始后不支持文本输入、`/new`、`/state` 或 `/quit`；
 - 使用只针对连续模式的严格近讲门：起始与最小有效语音均为 `150ms`、绝对 RMS 阈值 `0.018`、自适应噪声门 `3.5x`，
   用于降低电视、旁人说话、系统通知、耳机线摩擦和键盘敲击造成的误触发；
 - 未通过起始门时静默重试，不调用 ASR、Orchestrator 或 TTS，默认也不归档 WAV；校准时可临时设
   `VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true`，终端会显示拒绝原因与输入 WAV 路径，可回听被拒绝的原始/处理后音频；
 - 已确认开口但 VAD/ASR 失败时输出一行错误后继续监听，保留该录音用于诊断；麦克风或语音依赖不可用时退出；
-- 当前面向耳机输入和播放。不暂停音乐，也没有 AEC；扬声器外放支持留待 AEC 完成后处理。
+- 扬声器外放已接入 AEC 与播报打断，但仍需在真实设备上校准 `VOICE_AEC_DELAY_MS`；仅消除本应用的音乐和 TTS。
 
 上述阈值由 `.env` 中的 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、
 `VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD`、`VOICE_CONTINUOUS_ENDPOINT_NOISE_MULTIPLIER` 控制，默认值分别为
 `0.15`、`0.018`、`3.5`，不会影响 `--assistant`。环境声仍误触发时，优先逐步提高连续模式专用的能量阈值或连续时长；
 近讲语音被漏掉时再逐步降低。
+
+扬声器打断验收：
+
+```bash
+source ~/venvs/music-agent-phase2/bin/activate
+python -m app.voice_cli --continuous \
+  --user-id barge-test --session-id speaker-barge-1
+```
+
+1. 让助手完整播报，自己不说话：TTS 不应被自身回声或音乐误打断。
+2. 播报中近讲说“暂停”：确认开口后 TTS 应快速停止，同一句录音最终执行暂停。
+3. 播报中说“换一首”：旧回复不得补播，新指令只执行一次并真实换歌。
+4. 播报中轻咳、敲键盘或保持环境声：未通过严格近讲门时 TTS 应继续。
+5. 播放确认语被打断：ducking 与临时暂停应恢复，新指令随后生效。
+
+若扬声器回声仍触发近讲门，先以 `10ms` 为步长调整 `VOICE_AEC_DELAY_MS`；再逐步提高
+`VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD` 或
+`VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`。输入或输出设备变化后应重新启动并校准。
 
 “放首歌 / 放一首歌 / 给我放首歌”会直接播放本地已验证的泛播放候选；“放首轻快点的歌”等明确风格
 条件会走本地验证的条件播放链路，不会把“歌”或“轻快点的歌”当作曲名搜索。
@@ -279,4 +300,4 @@ python -m app.voice_cli --continuous
 - SenseVoiceSmall 在当前机器 CPU 推理约 0.4 秒/短句。
 - MPS 虽可运行 FunASR 但实测更慢，默认 CPU。
 - 用户录音通过 `tempfile.TemporaryDirectory` 暂存，完成后自动删除；不在仓库或 `data/` 下落地。
-- 当前 `voice_cli` 不实现 KWS、AEC、流式 ASR、播报打断或自动下一首；`--continuous` 是无唤醒词的半双工端点监听。
+- 当前 `voice_cli` 尚未实现 KWS 或流式 ASR；`--continuous` 已支持 AEC 扬声器输出与播报打断。

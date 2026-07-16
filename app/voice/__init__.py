@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 from app.voice.errors import (
     NoSpeechDetected,
+    VoiceAECFailure,
     VoiceASRFailure,
     VoiceDependencyError,
     VoiceDeviceError,
@@ -41,6 +42,7 @@ __all__ = [
     "SpeechSegment",
     "TranscriptionResult",
     "VoiceASRFailure",
+    "VoiceAECFailure",
     "VoiceDependencyError",
     "VoiceDeviceError",
     "VoiceError",

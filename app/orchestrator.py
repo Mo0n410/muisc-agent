@@ -365,7 +365,9 @@ class Orchestrator:
                 playback = await self._music.snapshot_dto(session_id)
                 current = playback.current_track
                 recent_tracks = list(self._recent_recommendations.get(session_id, []))
-                recent_tracks.extend(self._played_tracks_by_session.get(session_id, []))
+                recent_tracks.extend(
+                    self._recent_playback_exclusions(user_id, session_id)
+                )
                 requested_count = self._requested_recommendation_count(clean_text)
                 target_count = requested_count or 1
                 category = self._recommendation_playlist_tag(
@@ -1018,7 +1020,7 @@ class Orchestrator:
         """Pick and immediately play one verified chart/playlist candidate."""
         playback = await self._music.snapshot_dto(session_id)
         recent_tracks = list(self._recent_recommendations.get(session_id, []))
-        recent_tracks.extend(self._played_tracks_by_session.get(session_id, []))
+        recent_tracks.extend(self._recent_playback_exclusions(user_id, session_id))
         preferences = self._preferences.list_for_user(
             user_id, limit=self._max_preferences
         )
@@ -1225,6 +1227,21 @@ class Orchestrator:
             self._active_music_scope_by_session[session_id] = scope
         if self._history is not None and user_id:
             self._history.add(user_id, session_id, result.played_track)
+
+    def _recent_playback_exclusions(
+        self, user_id: str, session_id: str
+    ) -> list[TrackDTO]:
+        """Combine current-process context with persisted Session playback."""
+        tracks = list(self._played_tracks_by_session.get(session_id, []))
+        if self._history is not None:
+            tracks.extend(
+                self._history.recent_tracks_for_user(
+                    user_id,
+                    session_id=session_id,
+                    limit=20,
+                )
+            )
+        return tracks
 
     async def _handle_pause(self, session_id: str) -> tuple[str, list, PlaybackStateDTO]:
         result = await self._music.pause(session_id)
@@ -1686,6 +1703,16 @@ class Orchestrator:
                 retrieval_count += 1
                 if not catalog:
                     return await self._catalog_lookup_failed(session_id, text)
+                if self._is_scope_inheriting_change_request(text):
+                    # A bare “换一首” is already sufficiently explicit. Do
+                    # not ask a third model turn after the second local
+                    # retrieval: select a different verified candidate here.
+                    return await self._play_catalog_change_fallback(
+                        user_id,
+                        session_id,
+                        catalog,
+                        scope,
+                    )
                 continue
             if next_call.name == "select_catalog_tracks":
                 if self._is_reference_play_request(text):
@@ -1719,7 +1746,52 @@ class Orchestrator:
                     user_id, session_id, selected, scope=scope
                 )
                 return reply, tracks, selected_playback, IntentType.PLAY
+            if self._is_scope_inheriting_change_request(text):
+                return await self._play_catalog_change_fallback(
+                    user_id,
+                    session_id,
+                    catalog,
+                    scope,
+                )
             return await self._invalid_music_tool(session_id)
+
+    async def _play_catalog_change_fallback(
+        self,
+        user_id: str,
+        session_id: str,
+        catalog: dict[str, TrackDTO],
+        scope: ActiveMusicScope,
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO, IntentType | None]:
+        """Finish an unqualified change locally after a valid catalog lookup."""
+        playback = await self._music.snapshot_dto(session_id)
+        excluded = self._recent_playback_exclusions(user_id, session_id)
+        if playback.current_track is not None:
+            excluded.append(playback.current_track)
+        candidate = next(
+            (
+                track
+                for track in catalog.values()
+                if not any(
+                    self._same_recommendation_track(track, previous)
+                    for previous in excluded
+                )
+            ),
+            None,
+        )
+        if candidate is None:
+            return (
+                "暂时没有找到不同的可播放歌曲，请稍后再试。",
+                [],
+                playback,
+                IntentType.PLAY,
+            )
+        reply, tracks, selected_playback = await self._play_recommendation_immediately(
+            user_id,
+            session_id,
+            candidate,
+            scope=scope,
+        )
+        return reply, tracks, selected_playback, IntentType.PLAY
 
     async def _append_catalog_retrieval(
         self, catalog: dict[str, TrackDTO], source: str, value: str

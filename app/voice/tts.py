@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 import time
 from collections.abc import Iterator
 from typing import Any, Protocol, runtime_checkable
@@ -59,6 +60,15 @@ class MiniMaxStreamingTTSSynthesizer:
         self._first_audio_timeout_seconds = float(first_audio_timeout_seconds)
         self._read_timeout_seconds = float(read_timeout_seconds)
         self._client = client
+        self._response_lock = threading.Lock()
+        self._active_response: httpx.Response | None = None
+
+    def cancel_current_stream(self) -> None:
+        """Best-effort cross-thread cancellation for continuous-mode barge-in."""
+        with self._response_lock:
+            response = self._active_response
+        if response is not None:
+            response.close()
 
     def _validate_config(self) -> None:
         if not self._api_key:
@@ -163,6 +173,8 @@ class MiniMaxStreamingTTSSynthesizer:
         yielded_audio = False
         try:
             with client.stream("POST", self._url, headers=headers, json=self._payload(text)) as response:
+                with self._response_lock:
+                    self._active_response = response
                 if response.status_code >= 400:
                     raise VoiceTTSFailure(f"MiniMax TTS 请求失败（HTTP {response.status_code}）")
                 for event in self._json_events(response.iter_lines()):
@@ -193,6 +205,8 @@ class MiniMaxStreamingTTSSynthesizer:
         except Exception as exc:  # noqa: BLE001
             raise VoiceTTSFailure(f"MiniMax TTS 流式请求失败: {exc}") from exc
         finally:
+            with self._response_lock:
+                self._active_response = None
             if close_client:
                 client.close()
         if not yielded_audio:

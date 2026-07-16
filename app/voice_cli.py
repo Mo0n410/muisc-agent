@@ -10,10 +10,9 @@ forwarded to the orchestrator and the assistant's reply is printed.
 Runtime and MPV stay alive across turns so a play command keeps
 playing after the loop iteration.
 
-Continuous mode (``--continuous``) starts after one Enter press, then runs a
-half-duplex voice conversation: listen for one utterance, process and speak
-the reply, then listen again. It deliberately has no wake-word or barge-in
-support in this first Phase 4 slice.
+Continuous mode (``--continuous``) starts after one Enter press. During TTS it
+keeps an AEC-cleaned microphone capture active; confirmed near speech cancels
+the reply and the same captured utterance becomes the next turn.
 
 The CLI is intentionally tolerant of missing optional dependencies:
 the heavy voice extras (``numpy`` / ``sounddevice`` / ``scipy`` /
@@ -35,6 +34,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 from itertools import chain
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING, Any
 
 from app.cli_format import format_playback_state
@@ -83,6 +83,61 @@ class _ContinuousVoiceFatal(Exception):
         self.exit_code = exit_code
 
 
+class _BargeInMonitor:
+    """Own one microphone capture running concurrently with a TTS reply."""
+
+    def __init__(self, pipeline: Any, settings: Settings) -> None:
+        self.pipeline = pipeline
+        self.settings = settings
+        self.cancel_event = Event()
+        self.stop_event = Event()
+        self.speech_started = Event()
+        self.task: asyncio.Task[Any] | None = None
+        self.cancel_stream: Callable[[], None] | None = None
+
+    def confirm_speech(self) -> None:
+        self.speech_started.set()
+        self.cancel_event.set()
+        if self.cancel_stream is not None:
+            try:
+                self.cancel_stream()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("could not cancel active TTS response: %s", exc)
+
+    async def start(self) -> None:
+        if self.task is not None:
+            return
+        self.task = asyncio.create_task(
+            self.pipeline.capture_and_transcribe(
+                self.settings.voice_record_seconds,
+                archive_silence=self.settings.voice_continuous_save_rejected_capture,
+                require_endpoint_speech=True,
+                endpoint_start_speech_seconds=(
+                    self.settings.voice_continuous_endpoint_start_speech_seconds
+                ),
+                endpoint_min_speech_seconds=(
+                    self.settings.voice_continuous_endpoint_min_speech_seconds
+                ),
+                endpoint_energy_threshold=(
+                    self.settings.voice_continuous_endpoint_energy_threshold
+                ),
+                endpoint_noise_multiplier=(
+                    self.settings.voice_continuous_endpoint_noise_multiplier
+                ),
+                on_endpoint_speech_started=self.confirm_speech,
+                endpoint_stop_event=self.stop_event,
+            )
+        )
+
+    async def finish(self) -> Any | None:
+        if self.task is None:
+            return None
+        try:
+            return await self.task
+        except NoSpeechDetected:
+            return None
+
+
 # Optional visible delay before capture. Push-to-talk starts immediately by
 # default so short commands do not pay an unnecessary two-second penalty.
 # Kept module-level so tests and local experiments can monkeypatch it.
@@ -120,7 +175,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         description=(
             "Voice CLI. Choose one of three modes: "
             "``--once`` (single-shot capture) or ``--assistant`` "
-            "(push-to-talk), or ``--continuous`` (half-duplex continuous voice)."
+            "(push-to-talk), or ``--continuous`` (continuous voice with barge-in)."
         ),
     )
     mode = parser.add_mutually_exclusive_group(required=True)
@@ -138,7 +193,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     mode.add_argument(
         "--continuous",
         action="store_true",
-        help="After one Enter, continuously run half-duplex voice turns until Ctrl+C.",
+        help="After one Enter, run continuous voice turns with AEC barge-in until Ctrl+C.",
     )
     parser.add_argument(
         "--duration",
@@ -184,7 +239,13 @@ def _resolve_settings(args: argparse.Namespace, settings: Settings) -> Settings:
 # ---------------------------------------------------------------- builder
 
 
-def _build_pipeline(settings: Settings) -> VoicePipeline:
+def _build_pipeline(
+    settings: Settings,
+    *,
+    capture_sample_rate: int | None = None,
+    aec_processor: Any | None = None,
+    aec_reference_provider: Callable[[], bytes] | None = None,
+) -> VoicePipeline:
     """Construct the four voice adapters inside a guarded import."""
     try:
         from app.voice.asr import SenseVoiceRecognizer
@@ -197,9 +258,10 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
             "缺少可选依赖，无法运行语音链路。请执行：\n    pip install -e '.[dev,voice]'"
         ) from exc
 
+    active_capture_rate = capture_sample_rate or settings.voice_capture_sample_rate
     recorder = SoundDeviceRecorder(
         device=settings.voice_input_device,
-        sample_rate=settings.voice_capture_sample_rate,
+        sample_rate=active_capture_rate,
         channels=settings.voice_channels,
         dtype="float32",
         noise_suppression=settings.voice_noise_suppression,
@@ -207,6 +269,8 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
         highpass_hz=settings.voice_highpass_hz,
         agc_target_rms=settings.voice_agc_target_rms,
         noise_multiplier=settings.voice_endpoint_noise_multiplier,
+        aec_processor=aec_processor,
+        aec_reference_provider=aec_reference_provider,
     )
     vad = FunASRVAD(
         model_name=settings.voice_vad_model,
@@ -229,7 +293,7 @@ def _build_pipeline(settings: Settings) -> VoicePipeline:
         recorder=recorder,
         vad=vad,
         recognizer=recognizer,
-        capture_sample_rate=settings.voice_capture_sample_rate,
+        capture_sample_rate=active_capture_rate,
         asr_sample_rate=settings.voice_asr_sample_rate,
         vad_padding_ms=settings.voice_vad_padding_ms,
         endpoint_start_timeout_seconds=settings.voice_endpoint_start_timeout_seconds,
@@ -328,6 +392,20 @@ def _normalize_transcript(text: str) -> str:
 
 def _correct_voice_transcript(text: str) -> str:
     """Apply only explicit, high-confidence ASR corrections to voice input."""
+    duplicated_broadcast = re.fullmatch(r"播{2,}放(?P<remainder>.+)", text)
+    if duplicated_broadcast is not None:
+        corrected = "播放" + duplicated_broadcast.group("remainder")
+        logger.info("voice transcript corrected: %r -> %r", text, corrected)
+        return corrected
+    filler_generic_play = re.fullmatch(
+        r"(?:嗯+|呃+|额+)[，,\s]*"
+        r"(?P<command>(?:给我|帮我)?(?:播放|放|来)(?:一|1)?首?(?:歌|歌曲|音乐))",
+        text,
+    )
+    if filler_generic_play is not None:
+        corrected = filler_generic_play.group("command")
+        logger.info("voice transcript corrected: %r -> %r", text, corrected)
+        return corrected
     # SenseVoice occasionally doubles the leading command syllable. Restrict
     # this correction to an unambiguous music-command shape so titles such as
     # "放放假" remain literal text.
@@ -336,6 +414,10 @@ def _correct_voice_transcript(text: str) -> str:
     )
     if duplicated_play is not None:
         corrected = "放" + duplicated_play.group(1)
+        logger.info("voice transcript corrected: %r -> %r", text, corrected)
+        return corrected
+    if text == "随便放手":
+        corrected = "随便放首歌"
         logger.info("voice transcript corrected: %r -> %r", text, corrected)
         return corrected
     for pattern, replacement in _VOICE_HIGH_CONFIDENCE_CORRECTIONS:
@@ -395,14 +477,54 @@ async def _start_assistant_session(
     settings: Settings,
     tts_synthesizer: Any | None = None,
     audio_player: Any | None = None,
+    *,
+    coordinated_audio: bool = False,
 ) -> tuple[int, tuple[Any, Any, Any, Any] | None]:
     """Build the voice pipeline, application runtime, and TTS adapters once."""
-    try:
-        pipeline = _build_pipeline(settings)
-    except VoiceError as exc:
-        message, code = _format_error(exc)
-        print(message)
-        return code, None
+    coordinator = None
+    player_override = None
+    if coordinated_audio and audio_player is None:
+        try:
+            if settings.voice_endpoint_chunk_ms % 10:
+                raise ValueError("VOICE_ENDPOINT_CHUNK_MS 必须是 10ms 的整数倍才能启用 AEC")
+            from app.music.player import MpvPlayer  # noqa: WPS433
+            from app.voice.audio_coordinator import VoiceAudioCoordinator  # noqa: WPS433
+
+            coordinator = VoiceAudioCoordinator(
+                Path(settings.mpv_socket_dir or "/tmp"),
+                tts_sample_rate=settings.minimax_tts_sample_rate,
+                sample_rate=settings.voice_aec_sample_rate,
+            )
+            coordinator.start()
+            from app.voice.aec import WebRTCAecProcessor  # noqa: WPS433
+
+            pipeline = _build_pipeline(
+                settings,
+                capture_sample_rate=settings.voice_aec_sample_rate,
+                aec_processor=WebRTCAecProcessor(
+                    sample_rate=settings.voice_aec_sample_rate,
+                    delay_ms=settings.voice_aec_delay_ms,
+                ),
+                aec_reference_provider=coordinator.take_aec_reference,
+            )
+            player_override = MpvPlayer(
+                mpv_binary=settings.mpv_binary,
+                socket_dir=Path(settings.mpv_socket_dir or "/tmp"),
+                pcm_output_path=coordinator.music_fifo.path,
+                pcm_sample_rate=settings.voice_aec_sample_rate,
+            )
+        except Exception as exc:  # noqa: BLE001
+            if coordinator is not None:
+                coordinator.close()
+            print(f"语音助手启动失败：统一音频输出不可用：{exc}")
+            return EXIT_STARTUP_ERROR, None
+    else:
+        try:
+            pipeline = _build_pipeline(settings)
+        except VoiceError as exc:
+            message, code = _format_error(exc)
+            print(message)
+            return code, None
 
     print("正在加载语音识别模型...")
     try:
@@ -410,29 +532,26 @@ async def _start_assistant_session(
         if callable(warm_up):
             await warm_up()
     except Exception as exc:  # noqa: BLE001
-        # Startup is fail-fast: do not construct the runtime or enter the
-        # input loop when local speech recognition cannot be initialized.
+        if coordinator is not None:
+            coordinator.close()
         print(f"语音助手启动失败：{exc}")
         return EXIT_STARTUP_ERROR, None
 
     # The runtime builder is bound at module import time so tests can
-    # ``monkeypatch.setattr(vc_mod, "build_application_runtime",
-    # fake_builder)`` and we will pick the fake up here.
-    #
-    # NB: ``VoicePipeline`` does not own any long-lived resources at
-    # this stage — ``SoundDeviceRecorder.record`` opens the mic per
-    # call and ``FunASRVAD`` / ``SenseVoiceRecognizer`` hold no
-    # background streams. We therefore do not call any ``pipeline.close``
-    # here; if a future batch switches to a persistent microphone
-    # stream or a streaming ASR, that batch should add a real
-    # ``async def close(self)`` to the pipeline and call it here.
+    # monkeypatch it without loading the real provider/player stack.
     try:
-        runtime = await build_application_runtime(settings)
+        runtime = await build_application_runtime(
+            settings,
+            player_override=player_override,
+            audio_coordinator=coordinator,
+        )
     except Exception as exc:  # noqa: BLE001
         # ``build_application_runtime`` is responsible for cleaning up
         # any partially-constructed Provider / Player; the partial
         # voice-pipeline state is not owned by the ApplicationRuntime
         # and does not need explicit cleanup.
+        if coordinator is not None:
+            coordinator.close()
         print(f"语音助手启动失败：{exc}")
         return EXIT_STARTUP_ERROR, None
 
@@ -444,6 +563,8 @@ async def _start_assistant_session(
         tts_synthesizer = getattr(runtime, "tts_synthesizer", None)
     if audio_player is None:
         audio_player = getattr(runtime, "audio_player", None)
+    if audio_player is None and coordinator is not None:
+        audio_player = coordinator
     if tts_synthesizer is None or audio_player is None:
         from app.voice.audio_player import VoiceAudioPlayer  # noqa: WPS433
         from app.voice.tts import MiniMaxStreamingTTSSynthesizer  # noqa: WPS433
@@ -566,7 +687,7 @@ async def _run_continuous(
     tts_synthesizer: Any | None = None,
     audio_player: Any | None = None,
 ) -> int:
-    """Run a half-duplex, no-wake-word continuous voice conversation.
+    """Run a no-wake-word continuous conversation with AEC barge-in.
 
     The caller presses Enter once after startup. Each later turn is driven by
     endpointing: no confirmed speech retries silently, while successful and
@@ -577,6 +698,7 @@ async def _run_continuous(
         settings,
         tts_synthesizer=tts_synthesizer,
         audio_player=audio_player,
+        coordinated_audio=True,
     )
     if session is None:
         return code
@@ -682,19 +804,44 @@ async def _continuous_turn(
     if not normalized:
         return False
 
-    print(f"识别结果：{transcript}")
-    await _handle_assistant_text(
-        runtime,
-        settings,
-        user_id,
-        session_id,
-        normalized,
-        capture_seconds=capture_seconds,
-        recognition_seconds=recognition_seconds,
-        turn_started=turn_started,
-        tts_synthesizer=tts_synthesizer,
-        audio_player=audio_player,
-    )
+    while normalized:
+        print(f"识别结果：{transcript}")
+        coordinator = getattr(runtime, "audio_coordinator", None)
+        monitor = _BargeInMonitor(pipeline, settings) if coordinator is not None else None
+        await _handle_assistant_text(
+            runtime,
+            settings,
+            user_id,
+            session_id,
+            normalized,
+            capture_seconds=capture_seconds,
+            recognition_seconds=recognition_seconds,
+            turn_started=turn_started,
+            tts_synthesizer=tts_synthesizer,
+            audio_player=audio_player,
+            barge_in_monitor=monitor,
+        )
+        if monitor is None:
+            return True
+        try:
+            result = await monitor.finish()
+        except (VoiceDeviceError, VoiceDependencyError, VoiceRecordingError) as exc:
+            message, code = _format_error(exc)
+            print(message)
+            raise _ContinuousVoiceFatal(code) from exc
+        except VoiceError as exc:
+            message, _code = _format_error(exc)
+            print(message)
+            return True
+        if result is None or not monitor.speech_started.is_set():
+            return True
+        _print_saved_recording_path(pipeline)
+        transcript = _strip_asr_emoji(result.text)
+        normalized = _correct_voice_transcript(_normalize_transcript(transcript))
+        capture_seconds, recognition_seconds = _pipeline_stage_timings(
+            pipeline, fallback_total_seconds=0.0
+        )
+        turn_started = time.perf_counter()
     return True
 
 
@@ -911,6 +1058,7 @@ async def _handle_assistant_text(
     turn_started: float,
     tts_synthesizer: Any,
     audio_player: Any,
+    barge_in_monitor: _BargeInMonitor | None = None,
 ) -> None:
     """Run the shared orchestrator/TTS response path for text from any source."""
     orchestrator_started = time.perf_counter()
@@ -967,6 +1115,7 @@ async def _handle_assistant_text(
             settings=settings,
             tts_synthesizer=tts_synthesizer,
             audio_player=audio_player,
+            barge_in_monitor=barge_in_monitor,
         )
         _print_turn_timing(
             capture_seconds=capture_seconds,
@@ -1022,6 +1171,7 @@ async def _speak_reply(
     settings: Settings,
     tts_synthesizer: Any,
     audio_player: Any,
+    barge_in_monitor: _BargeInMonitor | None = None,
 ) -> tuple[float, float]:
     """Speak a reply and restore music even when the TTS provider fails.
 
@@ -1082,18 +1232,38 @@ async def _speak_reply(
             return synthesis_elapsed, playback_elapsed
         synthesis_elapsed = time.perf_counter() - synthesis_started
         await _duck_before_audio()
+        if barge_in_monitor is not None:
+            cancel_stream = getattr(tts_synthesizer, "cancel_current_stream", None)
+            if callable(cancel_stream):
+                barge_in_monitor.cancel_stream = cancel_stream
+            await barge_in_monitor.start()
         playback_started = time.perf_counter()
         try:
-            audio_player.play_pcm_stream(
+            # Audio rendering blocks for its duration. Keep it off the event
+            # loop so the active barge-in capture can signal cancellation.
+            playback_kwargs: dict[str, Any] = {
+                "sample_rate": tts_synthesizer.sample_rate,
+            }
+            if barge_in_monitor is not None:
+                playback_kwargs["cancel_event"] = barge_in_monitor.cancel_event
+            completed = await asyncio.to_thread(
+                audio_player.play_pcm_stream,
                 chain((first_chunk,), chunks),
-                sample_rate=tts_synthesizer.sample_rate,
+                **playback_kwargs,
             )
+            if completed is False:
+                close = getattr(chunks, "close", None)
+                if callable(close):
+                    close()
+                logger.info("TTS reply interrupted by confirmed near speech")
         except Exception as exc:  # noqa: BLE001
             print(f"播放 TTS 失败：{exc}")
             return synthesis_elapsed, playback_elapsed
         playback_elapsed = time.perf_counter() - playback_started
         return synthesis_elapsed, playback_elapsed
     finally:
+        if barge_in_monitor is not None and not barge_in_monitor.speech_started.is_set():
+            barge_in_monitor.stop_event.set()
         # 1. Give Bluetooth audio devices a moment to reset their
         # internal sample-rate / routing state before we restore
         # MPV's level. The delay runs even if synthesis / playback

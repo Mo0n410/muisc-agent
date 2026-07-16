@@ -195,6 +195,42 @@ async def test_endpoint_capture_requires_continuous_speech_before_starting(
 
 
 @pytest.mark.asyncio
+async def test_endpoint_capture_notifies_only_after_near_speech_gate_opens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1_200
+    stream = _FakeInputStream(
+        [
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.full((frames, 1), 0.06, dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+            np.zeros((frames, 1), dtype=np.float32),
+        ]
+    )
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+    started: list[None] = []
+
+    recorder = SoundDeviceRecorder(sample_rate=24_000, channels=1)
+    await recorder.record_until_silence(
+        max_duration_seconds=2.0,
+        start_timeout_seconds=1.0,
+        silence_seconds=0.1,
+        min_speech_seconds=0.15,
+        start_speech_seconds=0.15,
+        energy_threshold=0.01,
+        chunk_ms=50,
+        preroll_ms=150,
+        on_speech_start=lambda: started.append(None),
+    )
+
+    assert started == [None]
+
+
+@pytest.mark.asyncio
 async def test_endpoint_capture_rejects_short_transients_with_strict_continuous_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -304,6 +340,43 @@ async def test_endpoint_capture_returns_quiet_input_when_speech_never_starts(
 
     assert buffer.samples.shape == (frames * 2,)
     assert np.all(buffer.samples == 0)
+
+
+@pytest.mark.asyncio
+async def test_aec_capture_keeps_physical_microphone_as_raw_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_sd = _install_sd(monkeypatch)
+    frames = 1_200
+    stream = _FakeInputStream([np.full((frames, 1), 0.05, dtype=np.float32)])
+    fake_sd.InputStream.side_effect = lambda **kwargs: stream
+
+    class _Aec:
+        frame_samples = 240
+
+        def process(self, microphone: bytes, reference: bytes) -> bytes:
+            del reference
+            return bytes(len(microphone))
+
+    recorder = SoundDeviceRecorder(
+        sample_rate=24_000,
+        channels=1,
+        aec_processor=_Aec(),
+        aec_reference_provider=lambda: bytes(960),
+    )
+    processed = await recorder.record_until_silence(
+        max_duration_seconds=0.05,
+        start_timeout_seconds=0.05,
+        silence_seconds=0.05,
+        min_speech_seconds=0.05,
+        energy_threshold=0.01,
+        chunk_ms=50,
+        preroll_ms=0,
+    )
+
+    assert processed.samples.mean() == pytest.approx(0.0)
+    assert recorder.last_raw_buffer is not None
+    assert recorder.last_raw_buffer.samples.mean() == pytest.approx(0.05)
 
 
 # ---------------------------------------------------------------- shape handling

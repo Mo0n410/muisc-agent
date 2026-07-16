@@ -195,6 +195,16 @@ def test_correct_voice_transcript_collapses_only_unambiguous_duplicate_play_comm
     assert vc._correct_voice_transcript("放放假") == "放放假"
 
 
+def test_correct_voice_transcript_normalizes_confirmed_generic_play_errors() -> None:
+    assert vc._correct_voice_transcript("嗯，放首歌") == "放首歌"
+    assert vc._correct_voice_transcript("呃 给我放一首歌") == "给我放一首歌"
+    assert vc._correct_voice_transcript("随便放手") == "随便放首歌"
+    assert vc._correct_voice_transcript("播播放音乐") == "播放音乐"
+    assert vc._correct_voice_transcript("播播报一下新闻") == "播播报一下新闻"
+    assert vc._correct_voice_transcript("嗯，我想随便聊聊") == "嗯，我想随便聊聊"
+    assert vc._correct_voice_transcript("请你随便放手") == "请你随便放手"
+
+
 # ---------------------------------------------------------------- argparse / modes
 
 
@@ -341,6 +351,10 @@ async def test_continuous_retries_silence_then_handles_voice_and_stops_on_device
         update={
             "voice_continuous_save_rejected_capture": False,
             "voice_bluetooth_restore_delay": 0,
+            "voice_continuous_endpoint_start_speech_seconds": 0.15,
+            "voice_continuous_endpoint_min_speech_seconds": 0.15,
+            "voice_continuous_endpoint_energy_threshold": 0.018,
+            "voice_continuous_endpoint_noise_multiplier": 3.5,
         }
     )
     rc = await vc._run_continuous(
@@ -389,7 +403,12 @@ async def test_continuous_does_not_start_recording_until_bare_enter(
     monkeypatch.setattr(vc, "_announce_recording_start", AsyncMock())
 
     rc = await vc._run_continuous(
-        vc.get_settings(), "u1", "s1", input_reader=_reader
+        vc.get_settings(),
+        "u1",
+        "s1",
+        input_reader=_reader,
+        tts_synthesizer=_FakeTTS(),
+        audio_player=_FakeAudioPlayer(),
     )
 
     assert rc == vc.EXIT_DEVICE
@@ -458,7 +477,12 @@ async def test_continuous_stops_after_recording_failure(
     monkeypatch.setattr(vc, "_announce_recording_start", AsyncMock())
 
     rc = await vc._run_continuous(
-        vc.get_settings(), "u1", "s1", input_reader=AsyncMock(return_value="")
+        vc.get_settings(),
+        "u1",
+        "s1",
+        input_reader=AsyncMock(return_value=""),
+        tts_synthesizer=_FakeTTS(),
+        audio_player=_FakeAudioPlayer(),
     )
 
     assert rc == vc.EXIT_RUNTIME

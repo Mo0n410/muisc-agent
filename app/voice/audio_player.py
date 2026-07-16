@@ -17,8 +17,9 @@ startup latency and complicate shutdown ordering.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from pathlib import Path
+from threading import Event
 from typing import Protocol, runtime_checkable
 
 from app.voice.errors import VoiceRecordingError
@@ -145,7 +146,14 @@ class VoiceAudioPlayer:
                 f"播放 TTS wav 失败: {exc!r}"
             ) from exc
 
-    def play_pcm_stream(self, chunks: Iterable[bytes], *, sample_rate: int) -> None:
+    def play_pcm_stream(
+        self,
+        chunks: Iterable[bytes],
+        *,
+        sample_rate: int,
+        cancel_event: Event | None = None,
+        on_output: Callable[[bytes], None] | None = None,
+    ) -> bool:
         """Play signed-16-bit mono PCM as it arrives from streaming TTS.
 
         The first chunk is already available before this method is called, so
@@ -173,7 +181,10 @@ class VoiceAudioPlayer:
             with sd.OutputStream(
                 samplerate=int(sample_rate), channels=1, dtype="int16"
             ) as output:
+                frame_samples = max(1, int(sample_rate) // 100)
                 for chunk in chunks:
+                    if cancel_event is not None and cancel_event.is_set():
+                        return False
                     if not isinstance(chunk, bytes) or not chunk:
                         raise VoiceRecordingError("TTS PCM 分片无效")
                     pcm = remainder + chunk
@@ -190,10 +201,21 @@ class VoiceAudioPlayer:
                     samples = np.frombuffer(pcm, dtype="<i2")
                     if not samples.size:
                         continue
-                    output.write(samples.reshape(-1, 1))
-                    wrote_audio = True
-                    total_samples += samples.size
-                    peak = max(peak, int(np.abs(samples.astype("int32")).max()))
+                    for start in range(0, samples.size, frame_samples):
+                        if cancel_event is not None and cancel_event.is_set():
+                            return False
+                        frame = samples[start : start + frame_samples]
+                        output.write(frame.reshape(-1, 1))
+                        if on_output is not None:
+                            try:
+                                on_output(frame.astype("<i2", copy=False).tobytes())
+                            except Exception as exc:  # noqa: BLE001
+                                raise VoiceRecordingError(
+                                    f"TTS 输出参考回调失败: {exc}"
+                                ) from exc
+                        wrote_audio = True
+                        total_samples += frame.size
+                        peak = max(peak, int(np.abs(frame.astype("int32")).max()))
         except VoiceRecordingError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -209,6 +231,7 @@ class VoiceAudioPlayer:
             sample_rate,
             peak,
         )
+        return True
 
 
 class FakeVoiceAudioPlayer:
@@ -228,12 +251,13 @@ class FakeVoiceAudioPlayer:
             raise self.exceptions.pop(0)
         self.played.append(Path(path))
 
-    def play_pcm_stream(self, chunks: Iterable[bytes], *, sample_rate: int) -> None:
+    def play_pcm_stream(self, chunks: Iterable[bytes], *, sample_rate: int, **_kwargs) -> bool:
         self.played.append(Path(f"pcm-{sample_rate}"))
         # Exercise the iterator so provider-side errors are observable in
         # tests, matching the production player behaviour.
         for _chunk in chunks:
             pass
+        return True
 
 
 @runtime_checkable
@@ -241,5 +265,10 @@ class _AudioPlayerLike(Protocol):
     def play_wav(self, path: Path) -> None: ...  # pragma: no cover
 
     def play_pcm_stream(
-        self, chunks: Iterable[bytes], *, sample_rate: int
-    ) -> None: ...  # pragma: no cover
+        self,
+        chunks: Iterable[bytes],
+        *,
+        sample_rate: int,
+        cancel_event: Event | None = None,
+        on_output: Callable[[bytes], None] | None = None,
+    ) -> bool: ...  # pragma: no cover

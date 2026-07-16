@@ -27,6 +27,7 @@ dev = [
 # These are heavy and must NOT be required for Phase 1. Install with:
 #   pip install -e ".[dev,voice]"
 voice = [
+    "aec-audio-processing==1.0.1",
     "numpy>=2,<3",
     "sounddevice==0.5.5",
     "soundfile==0.14.0",

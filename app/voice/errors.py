@@ -42,6 +42,10 @@ class VoiceTTSFailure(VoiceError):
     """
 
 
+class VoiceAECFailure(VoiceError):
+    """Acoustic echo cancellation could not process a duplex audio frame."""
+
+
 class NoSpeechDetected(VoiceError):
     """VAD found no speech in the captured audio. The CLI uses this to
     exit with a non-error status code (no transcript to report)."""

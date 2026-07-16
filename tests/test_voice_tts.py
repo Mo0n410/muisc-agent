@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from unittest.mock import MagicMock
 
 import httpx
 import pytest
@@ -21,6 +22,16 @@ def _synth(transport: httpx.BaseTransport | None = None, **overrides):
     }
     kwargs.update(overrides)
     return MiniMaxStreamingTTSSynthesizer(**kwargs)
+
+
+def test_cancel_current_stream_closes_active_http_response() -> None:
+    response = MagicMock()
+    synthesizer = _synth()
+    synthesizer._active_response = response
+
+    synthesizer.cancel_current_stream()
+
+    response.close.assert_called_once_with()
 
 
 def test_stream_pcm_posts_expected_minimax_payload() -> None:

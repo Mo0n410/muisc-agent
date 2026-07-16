@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -170,3 +171,35 @@ def test_play_pcm_stream_rejects_an_incomplete_final_sample(
 
     with pytest.raises(VoiceRecordingError, match="末尾缺少"):
         VoiceAudioPlayer().play_pcm_stream([b"\x00"], sample_rate=32000)
+
+
+def test_play_pcm_stream_checks_cancellation_at_10ms_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _OutputStream:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args) -> None:
+            return None
+
+        def write(self, _samples) -> None:
+            cancelled.set()
+
+    cancelled = Event()
+    references: list[bytes] = []
+    monkeypatch.setitem(
+        sys.modules,
+        "sounddevice",
+        SimpleNamespace(OutputStream=lambda **_: _OutputStream()),
+    )
+
+    completed = VoiceAudioPlayer().play_pcm_stream(
+        [b"\x00\x00" * 960],
+        sample_rate=32000,
+        cancel_event=cancelled,
+        on_output=references.append,
+    )
+
+    assert completed is False
+    assert references == [b"\x00\x00" * 320]

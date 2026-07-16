@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.builders import build_llm, build_music_provider, build_player
 from app.config import Settings, get_settings
@@ -45,6 +46,7 @@ class ApplicationRuntime:
     player: AudioPlayer
     music_service: MusicService
     orchestrator: Orchestrator
+    audio_coordinator: Any | None = None
 
     # Tracks whether :meth:`close` has already run so repeated calls
     # are safe (idempotent). Marked ``init=False, repr=False`` so the
@@ -72,6 +74,11 @@ class ApplicationRuntime:
             await self.player.close()
         except Exception as exc:  # noqa: BLE001
             logger.warning("player close failed: %s", exc)
+        if self.audio_coordinator is not None:
+            try:
+                self.audio_coordinator.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("audio coordinator close failed: %s", exc)
         try:
             await self.provider.aclose()
         except Exception as exc:  # noqa: BLE001
@@ -80,6 +87,9 @@ class ApplicationRuntime:
 
 async def build_application_runtime(
     settings: Settings | None = None,
+    *,
+    player_override: AudioPlayer | None = None,
+    audio_coordinator: Any | None = None,
 ) -> ApplicationRuntime:
     """Build the full application runtime.
 
@@ -99,7 +109,7 @@ async def build_application_runtime(
     try:
         llm = build_llm(resolved)
         provider = build_music_provider(resolved)
-        player = build_player(resolved)
+        player = player_override if player_override is not None else build_player(resolved)
 
         service = MusicService(
             provider=provider,
@@ -139,4 +149,5 @@ async def build_application_runtime(
         player=player,  # type: ignore[arg-type]
         music_service=service,
         orchestrator=orchestrator,
+        audio_coordinator=audio_coordinator,
     )

@@ -146,6 +146,47 @@ def test_command_args_use_input_ipc_server(
     assert ipc_flag.endswith(".sock")
 
 
+def test_command_args_route_music_pcm_to_an_injected_coordinator(
+    short_tmp_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: dict[str, object] = {}
+
+    class _StubProcess:
+        returncode = 0
+
+        async def wait(self) -> int:
+            return 0
+
+        @property
+        def stderr(self):
+            return None
+
+    async def fake_exec(*cmd, **_kw):
+        captured["cmd"] = list(cmd)
+        return _StubProcess()
+
+    player = MpvPlayer(
+        socket_dir=short_tmp_dir,
+        pcm_output_path=short_tmp_dir / "music.pcm",
+    )
+    player._wait_for_socket = lambda _proc: asyncio.sleep(0)  # type: ignore[assignment]
+
+    async def runner() -> None:
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+        await player.play("http://example/audio.mp3", volume=40)
+
+    asyncio.run(runner())
+
+    cmd = captured["cmd"]
+    assert isinstance(cmd, list)
+    assert "--ao=pcm" in cmd
+    assert f"--ao-pcm-file={short_tmp_dir / 'music.pcm'}" in cmd
+    assert "--ao-pcm-waveheader=no" in cmd
+    assert "--audio-samplerate=48000" in cmd
+    assert "--audio-channels=stereo" in cmd
+    assert "--audio-format=s16" in cmd
+
+
 def test_no_shell_true_in_source() -> None:
     src = Path("app/music/player.py").read_text(encoding="utf-8")
     assert "shell=True" not in src
