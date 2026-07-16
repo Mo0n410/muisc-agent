@@ -295,6 +295,19 @@ async def test_pipeline_uses_endpointed_capture_when_recorder_supports_it() -> N
     ]
 
 
+@pytest.mark.asyncio
+async def test_pipeline_allows_continuous_min_speech_override() -> None:
+    pipeline, recorder, _, _ = _build_pipeline(
+        vad_segments=[SpeechSegment(start_ms=200, end_ms=800)]
+    )
+    endpointed = _EndpointedFakeRecorder(recorder._buffer)
+    pipeline._recorder = endpointed  # type: ignore[assignment]
+
+    await pipeline.capture_and_transcribe(3.0, endpoint_min_speech_seconds=0.15)
+
+    assert endpointed.endpoint_calls[0]["min_speech_seconds"] == 0.15
+
+
 # ------------------------------------------------- clip precision (real soundfile)
 
 

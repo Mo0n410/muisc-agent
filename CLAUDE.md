@@ -294,8 +294,9 @@ music-agent 是一个本地音乐语音助手项目，目标是通过文本或�
 阶段四已提供 `--continuous` 的无唤醒词半双工监听首版：启动完成后按一次空回车，首轮提示音后自动持续执行
 “监听一句 -> 端点/VAD/ASR -> 业务处理 -> 完整 TTS 播报 -> 自动重听”。播报中不监听、不支持打断；启动后只能以
 `Ctrl+C` 退出，不接受键入文本或 `/new`、`/state`、`/quit`。从未检测到开口的超时会静默重试，既不调用
-ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近讲起始门：默认连续 `150ms`、绝对 RMS
+ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近讲起始与最小有效语音门：默认均为 `150ms`、绝对 RMS
 阈值 `0.018`、自适应噪声门 `3.5x`，由 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、
+`VOICE_CONTINUOUS_ENDPOINT_MIN_SPEECH_SECONDS`、
 `VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD`、`VOICE_CONTINUOUS_ENDPOINT_NOISE_MULTIPLIER` 调整，且绝不影响
 `--assistant` 的 `VOICE_ENDPOINT_*` 参数。仅调试校准时可设
 `VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true`，保存被该门拒绝的输入/处理后 WAV，并在终端输出输入 WAV 路径和拒绝原因；默认关闭以免环境候选积累文件。
@@ -303,6 +304,8 @@ ASR/Orchestrator/TTS，也不归档 WAV。连续模式额外使用严格的近�
 当前目标设备为耳机输入和播放，不暂停音乐、未实现 AEC；扬声器外放必须等 AEC 接入和实际环境验收后再支持。
 真实设备上若连续模式仍被环境声触发，优先提高 `VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD` 或
 `VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`；若近讲语音被拒绝，再逐步降低这些连续模式专用值。
+“放首歌 / 放一首歌 / 给我放首歌”直接走本地已验证的泛播放候选；“放首轻快点的歌”等明确风格
+条件复用条件播放链路，LLM 只能提出候选，本地验证后才会实际启动，不能按“轻快点的歌”曲名搜索。
 
 ### 测试状态
 

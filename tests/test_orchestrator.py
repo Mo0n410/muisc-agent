@@ -966,7 +966,17 @@ async def test_single_recommendation_plays_immediately_and_records_history(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("phrase", ["随便放首歌", "随便来一首", "随机放首歌"])
+@pytest.mark.parametrize(
+    "phrase",
+    [
+        "随便放首歌",
+        "随便来一首",
+        "随机放首歌",
+        "放首歌",
+        "放一首歌",
+        "给我放首歌",
+    ],
+)
 async def test_random_play_request_starts_a_verified_curated_track_locally(
     temp_db_path: Path, phrase: str
 ) -> None:
@@ -995,6 +1005,29 @@ async def test_random_play_request_starts_a_verified_curated_track_locally(
     assert response.reply == "正在播放：随机候选"
     assert any(action[0] == "play" for action in player.actions)
     assert llm.calls == []
+
+
+@pytest.mark.asyncio
+async def test_conditioned_generic_play_uses_verified_recommendation_flow(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+
+    class RecommendingLLM(FakeChatLLM):
+        async def chat(self, user_text, history, preferences):
+            assert user_text == "放首轻快点的歌"
+            return "我推荐《稻香》。"
+
+    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+
+    response = await orch.handle("u1", "s1", "放首轻快点的歌")
+
+    assert response.intent.type == IntentType.PLAY
+    assert response.playback.current_track is not None
+    assert response.playback.current_track.name == "稻香"
+    assert response.reply == "正在播放：稻香 - 周杰伦"
+    assert [action[0] for action in player.actions] == ["play"]
 
 
 @pytest.mark.asyncio

@@ -617,6 +617,9 @@ async def _continuous_turn(
             endpoint_start_speech_seconds=(
                 settings.voice_continuous_endpoint_start_speech_seconds
             ),
+            endpoint_min_speech_seconds=(
+                settings.voice_continuous_endpoint_min_speech_seconds
+            ),
             endpoint_energy_threshold=settings.voice_continuous_endpoint_energy_threshold,
             endpoint_noise_multiplier=settings.voice_continuous_endpoint_noise_multiplier,
         )

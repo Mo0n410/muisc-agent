@@ -150,11 +150,14 @@ class VoicePipeline:
         archive_silence: bool = True,
         require_endpoint_speech: bool = False,
         endpoint_start_speech_seconds: float | None = None,
+        endpoint_min_speech_seconds: float | None = None,
         endpoint_energy_threshold: float | None = None,
         endpoint_noise_multiplier: float | None = None,
     ) -> TranscriptionResult:
         if endpoint_start_speech_seconds is not None and endpoint_start_speech_seconds <= 0:
             raise ValueError("endpoint_start_speech_seconds must be > 0")
+        if endpoint_min_speech_seconds is not None and endpoint_min_speech_seconds < 0:
+            raise ValueError("endpoint_min_speech_seconds must be >= 0")
         if endpoint_energy_threshold is not None and not 0 < endpoint_energy_threshold <= 1:
             raise ValueError("endpoint_energy_threshold must be in (0, 1]")
         if endpoint_noise_multiplier is not None and endpoint_noise_multiplier < 1:
@@ -175,7 +178,11 @@ class VoicePipeline:
                         self._endpoint_start_timeout_seconds, duration_seconds
                     ),
                     silence_seconds=self._endpoint_silence_seconds,
-                    min_speech_seconds=self._endpoint_min_speech_seconds,
+                    min_speech_seconds=(
+                        endpoint_min_speech_seconds
+                        if endpoint_min_speech_seconds is not None
+                        else self._endpoint_min_speech_seconds
+                    ),
                     start_speech_seconds=(
                         endpoint_start_speech_seconds
                         if endpoint_start_speech_seconds is not None

@@ -242,7 +242,7 @@ python -m app.voice_cli --continuous
 
 - 首版为半双工：播报期间不监听，不支持语音打断；
 - 仅支持 `Ctrl+C` 退出；开始后不支持文本输入、`/new`、`/state` 或 `/quit`；
-- 使用只针对连续模式的严格近讲起始门：`150ms` 连续音量、绝对 RMS 阈值 `0.018`、自适应噪声门 `3.5x`，
+- 使用只针对连续模式的严格近讲门：起始与最小有效语音均为 `150ms`、绝对 RMS 阈值 `0.018`、自适应噪声门 `3.5x`，
   用于降低电视、旁人说话、系统通知、耳机线摩擦和键盘敲击造成的误触发；
 - 未通过起始门时静默重试，不调用 ASR、Orchestrator 或 TTS，默认也不归档 WAV；校准时可临时设
   `VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true`，终端会显示拒绝原因与输入 WAV 路径，可回听被拒绝的原始/处理后音频；
@@ -253,6 +253,9 @@ python -m app.voice_cli --continuous
 `VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD`、`VOICE_CONTINUOUS_ENDPOINT_NOISE_MULTIPLIER` 控制，默认值分别为
 `0.15`、`0.018`、`3.5`，不会影响 `--assistant`。环境声仍误触发时，优先逐步提高连续模式专用的能量阈值或连续时长；
 近讲语音被漏掉时再逐步降低。
+
+“放首歌 / 放一首歌 / 给我放首歌”会直接播放本地已验证的泛播放候选；“放首轻快点的歌”等明确风格
+条件会走本地验证的条件播放链路，不会把“歌”或“轻快点的歌”当作曲名搜索。
 
 退出码：
 

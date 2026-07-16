@@ -55,6 +55,17 @@ _PLAYLIST_TAGS = (
     "古风",
 )
 
+_GENERIC_PLAY_UNQUALIFIED_RE = re.compile(
+    r"^(?:给我|帮我)?(?:播放|放|来)(?:一|1)?首?(?:歌|歌曲|音乐)$"
+)
+_GENERIC_PLAY_CONDITION_RE = re.compile(
+    r"^(?:给我|帮我)?(?:播放|放|来)(?:一|1)?首?"
+    r"(?P<condition>轻快(?:一点|点|一些|些)?|欢快(?:一点|点|一些|些)?|"
+    r"舒缓(?:一点|点|一些|些)?|安静(?:一点|点|一些|些)?|"
+    r"治愈(?:一点|点|一些|些)?|伤感(?:一点|点|一些|些)?)"
+    r"(?:的)?(?:歌|歌曲|音乐)$"
+)
+
 
 # Anchored at the start of the reply (optionally after a short ack
 # "好，"/"好的，"/"没问题，"/"好："/"好的："/"没问题："). "正在播放" /
@@ -149,6 +160,7 @@ class Orchestrator:
             and self._is_confirmation(clean_text)
         )
         is_random_play = self._is_random_play_request(clean_text)
+        generic_play_condition = self._generic_play_condition(clean_text)
         is_change_track = self._is_change_track_request(clean_text)
         is_exclude_current_artist = self._is_exclude_current_artist_request(clean_text)
         selection_index = self._recommendation_selection_index(clean_text)
@@ -183,10 +195,15 @@ class Orchestrator:
         self._conversations.add_message(session_id, user_id, "user", clean_text)
 
         # 4) Dispatch.
-        if is_random_play:
+        if is_random_play or generic_play_condition == "":
             intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
             reply, tracks, playback = await self._handle_random_play(
                 user_id, session_id, clean_text
+            )
+        elif generic_play_condition is not None:
+            intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
+            reply, tracks, playback = await self._handle_change_track(
+                user_id, session_id, clean_text, history
             )
         elif is_exclude_current_artist:
             intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
@@ -483,6 +500,20 @@ class Orchestrator:
                 normalized,
             )
         )
+
+    @staticmethod
+    def _generic_play_condition(text: str) -> str | None:
+        """Return a generic-play condition, or ``""`` for an unqualified ask.
+
+        Bare requests such as ``放首歌`` mean a locally curated song, not a
+        title search for ``歌``. A small explicit adjective set keeps phrases
+        such as ``周杰伦的歌`` on the normal specific-search path.
+        """
+        normalized = re.sub(r"\s+", "", text).strip("，。！？!? ")
+        if _GENERIC_PLAY_UNQUALIFIED_RE.fullmatch(normalized):
+            return ""
+        match = _GENERIC_PLAY_CONDITION_RE.fullmatch(normalized)
+        return match.group("condition") if match is not None else None
 
     @staticmethod
     def _is_exclude_current_artist_request(text: str) -> bool:

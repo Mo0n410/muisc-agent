@@ -62,13 +62,16 @@ Gemini 默认语音回复应控制在 50 字以内。
 按一次空回车播放首轮提示音并进入“监听一句 -> 识别/处理 -> 完整播报 -> 自动重听”循环；仅 `Ctrl+C`
 退出，不能键入文本或使用 `/new`、`/state`、`/quit`。首版使用耳机输入/播放，不引入 AEC、不在监听时
 暂停音乐，也不支持播报打断；后续支持扬声器外放前必须先完成 AEC。它使用只作用于连续模式的严格近讲起始门：
-`150ms` 连续音量、绝对阈值 `0.018`、自适应噪声门 `3.5x`，分别由
-`VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、`VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD` 和
+`150ms` 起始和最小有效语音、绝对阈值 `0.018`、自适应噪声门 `3.5x`，分别由
+`VOICE_CONTINUOUS_ENDPOINT_START_SPEECH_SECONDS`、`VOICE_CONTINUOUS_ENDPOINT_MIN_SPEECH_SECONDS`、
+`VOICE_CONTINUOUS_ENDPOINT_ENERGY_THRESHOLD` 和
 `VOICE_CONTINUOUS_ENDPOINT_NOISE_MULTIPLIER` 调整，不得修改 `VOICE_ENDPOINT_*` 以影响 `--assistant`。
 未通过这道门的候选会在 VAD/ASR 前静默丢弃，默认不保存 WAV；仅在校准时可设
 `VOICE_CONTINUOUS_SAVE_REJECTED_CAPTURE=true` 保存被拒绝的输入/处理后 WAV，并输出其输入 WAV 路径与拒绝原因。端点已确认开口后 VAD/ASR
 失败的录音仍保留作诊断。首轮提示音后，
 成功或可恢复失败的回合才在终端重新显示一次“正在监听...”，静默重试不刷屏。
+“放首歌 / 放一首歌 / 给我放首歌”是本地泛播放，直接从已验证可播候选启动；“放首轻快点的歌”
+等明确风格词会进入条件播放链路，不得将“歌”或“轻快点的歌”作为曲名搜索。
 
 ## 不可违反的业务约束
 

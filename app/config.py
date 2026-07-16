@@ -63,6 +63,9 @@ class Settings(BaseSettings):
     voice_continuous_endpoint_start_speech_seconds: float = Field(
         default=0.15, gt=0, le=2
     )
+    voice_continuous_endpoint_min_speech_seconds: float = Field(
+        default=0.15, ge=0, le=5
+    )
     voice_continuous_endpoint_energy_threshold: float = Field(default=0.018, gt=0, le=1)
     voice_continuous_endpoint_noise_multiplier: float = Field(default=3.5, ge=1, le=20)
     voice_continuous_save_rejected_capture: bool = Field(default=False)

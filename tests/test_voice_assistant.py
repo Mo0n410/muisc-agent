@@ -297,6 +297,7 @@ async def test_continuous_retries_silence_then_handles_voice_and_stops_on_device
             archive_silence: bool = True,
             require_endpoint_speech: bool = False,
             endpoint_start_speech_seconds: float | None = None,
+            endpoint_min_speech_seconds: float | None = None,
             endpoint_energy_threshold: float | None = None,
             endpoint_noise_multiplier: float | None = None,
         ) -> Any:
@@ -304,6 +305,7 @@ async def test_continuous_retries_silence_then_handles_voice_and_stops_on_device
             assert archive_silence is False
             assert require_endpoint_speech is True
             assert endpoint_start_speech_seconds == 0.15
+            assert endpoint_min_speech_seconds == 0.15
             assert endpoint_energy_threshold == 0.018
             assert endpoint_noise_multiplier == 3.5
             if self.calls == 1:
