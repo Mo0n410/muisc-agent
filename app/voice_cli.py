@@ -44,6 +44,7 @@ from app.voice import (
     VoiceASRFailure,
     VoiceError,
 )
+from app.voice.gui_events import VoiceGuiEventReporter, reporter_for_gui
 
 # ``VoicePipeline`` is deliberately NOT imported at module level: we
 # import it inside ``_build_pipeline`` so the test fixture's monkeypatch
@@ -207,6 +208,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Override VOICE_INPUT_DEVICE (PortAudio device name or index).",
     )
     parser.add_argument(
+        "--output-device",
+        default=None,
+        help="Override VOICE_OUTPUT_DEVICE (PortAudio device name or index).",
+    )
+    parser.add_argument(
         "--user-id",
         default="default-user",
         help="Long-term preferences are keyed on this id (default-user).",
@@ -231,6 +237,11 @@ def _resolve_settings(args: argparse.Namespace, settings: Settings) -> Settings:
         if not device:
             raise SystemExit("--device must be a non-empty PortAudio device name or index")
         overrides["voice_input_device"] = int(device) if device.isdecimal() else device
+    if args.output_device is not None:
+        device = args.output_device.strip()
+        if not device:
+            raise SystemExit("--output-device must be a non-empty PortAudio device name or index")
+        overrides["voice_output_device"] = int(device) if device.isdecimal() else device
     if not overrides:
         return settings
     return settings.model_copy(update=overrides)
@@ -245,6 +256,7 @@ def _build_pipeline(
     capture_sample_rate: int | None = None,
     aec_processor: Any | None = None,
     aec_reference_provider: Callable[[], bytes] | None = None,
+    on_input_level: Callable[[float], None] | None = None,
 ) -> VoicePipeline:
     """Construct the four voice adapters inside a guarded import."""
     try:
@@ -307,6 +319,7 @@ def _build_pipeline(
             Path(settings.voice_recordings_dir) if settings.voice_save_recordings else None
         ),
         save_processed_recordings=settings.voice_save_processed_recordings,
+        on_input_level=on_input_level,
     )
 
 
@@ -481,6 +494,8 @@ async def _start_assistant_session(
     coordinated_audio: bool = False,
 ) -> tuple[int, tuple[Any, Any, Any, Any] | None]:
     """Build the voice pipeline, application runtime, and TTS adapters once."""
+    reporter = reporter_for_gui()
+    reporter.status("starting", message="正在准备语音助手")
     coordinator = None
     player_override = None
     if coordinated_audio and audio_player is None:
@@ -494,19 +509,23 @@ async def _start_assistant_session(
                 Path(settings.mpv_socket_dir or "/tmp"),
                 tts_sample_rate=settings.minimax_tts_sample_rate,
                 sample_rate=settings.voice_aec_sample_rate,
+                output_device=settings.voice_output_device,
+                on_output_level=reporter.speaker_level if reporter.enabled else None,
             )
             coordinator.start()
             from app.voice.aec import WebRTCAecProcessor  # noqa: WPS433
 
-            pipeline = _build_pipeline(
-                settings,
-                capture_sample_rate=settings.voice_aec_sample_rate,
-                aec_processor=WebRTCAecProcessor(
+            pipeline_kwargs: dict[str, Any] = {
+                "capture_sample_rate": settings.voice_aec_sample_rate,
+                "aec_processor": WebRTCAecProcessor(
                     sample_rate=settings.voice_aec_sample_rate,
                     delay_ms=settings.voice_aec_delay_ms,
                 ),
-                aec_reference_provider=coordinator.take_aec_reference,
-            )
+                "aec_reference_provider": coordinator.take_aec_reference,
+            }
+            if reporter.enabled:
+                pipeline_kwargs["on_input_level"] = reporter.microphone_level
+            pipeline = _build_pipeline(settings, **pipeline_kwargs)
             player_override = MpvPlayer(
                 mpv_binary=settings.mpv_binary,
                 socket_dir=Path(settings.mpv_socket_dir or "/tmp"),
@@ -516,13 +535,18 @@ async def _start_assistant_session(
         except Exception as exc:  # noqa: BLE001
             if coordinator is not None:
                 coordinator.close()
+            reporter.close()
             print(f"语音助手启动失败：统一音频输出不可用：{exc}")
             return EXIT_STARTUP_ERROR, None
     else:
         try:
-            pipeline = _build_pipeline(settings)
+            pipeline_kwargs = {}
+            if reporter.enabled:
+                pipeline_kwargs["on_input_level"] = reporter.microphone_level
+            pipeline = _build_pipeline(settings, **pipeline_kwargs)
         except VoiceError as exc:
             message, code = _format_error(exc)
+            reporter.close()
             print(message)
             return code, None
 
@@ -534,6 +558,7 @@ async def _start_assistant_session(
     except Exception as exc:  # noqa: BLE001
         if coordinator is not None:
             coordinator.close()
+        reporter.close()
         print(f"语音助手启动失败：{exc}")
         return EXIT_STARTUP_ERROR, None
 
@@ -552,6 +577,7 @@ async def _start_assistant_session(
         # and does not need explicit cleanup.
         if coordinator is not None:
             coordinator.close()
+        reporter.close()
         print(f"语音助手启动失败：{exc}")
         return EXIT_STARTUP_ERROR, None
 
@@ -583,6 +609,7 @@ async def _start_assistant_session(
         if audio_player is None:
             audio_player = VoiceAudioPlayer()
 
+    runtime.gui_event_reporter = reporter
     return EXIT_OK, (pipeline, runtime, tts_synthesizer, audio_player)
 
 
@@ -671,6 +698,7 @@ async def _run_assistant(
             )
     finally:
         await runtime.close()
+        _close_gui_reporter(runtime)
 
     print("\n再见。")
     return EXIT_OK
@@ -724,6 +752,7 @@ async def _run_continuous(
 
         await _announce_recording_start(settings)
         print("正在监听...")
+        _set_gui_status(runtime, "listening", "正在聆听")
         while True:
             visible = await _continuous_turn(
                 pipeline,
@@ -740,6 +769,7 @@ async def _run_continuous(
         return exc.exit_code
     finally:
         await runtime.close()
+        _close_gui_reporter(runtime)
 
 
 async def _continuous_turn(
@@ -756,6 +786,7 @@ async def _continuous_turn(
     from app.voice import VoiceDependencyError, VoiceDeviceError, VoiceRecordingError
 
     turn_started = time.perf_counter()
+    _set_gui_status(runtime, "listening", "正在聆听")
     capture_started = time.perf_counter()
     try:
         result = await pipeline.capture_and_transcribe(
@@ -806,6 +837,8 @@ async def _continuous_turn(
 
     while normalized:
         print(f"识别结果：{transcript}")
+        _set_gui_transcript(runtime, transcript)
+        _set_gui_status(runtime, "thinking", "正在理解")
         coordinator = getattr(runtime, "audio_coordinator", None)
         monitor = _BargeInMonitor(pipeline, settings) if coordinator is not None else None
         await _handle_assistant_text(
@@ -988,6 +1021,7 @@ async def _assistant_turn(
     )
     transcript = _strip_asr_emoji(result.text)
     print(f"识别结果：{transcript}")
+    _set_gui_transcript(runtime, transcript)
     normalized = _correct_voice_transcript(_normalize_transcript(transcript))
     if not normalized:
         print("没有识别到有效文字。")
@@ -1090,6 +1124,7 @@ async def _handle_assistant_text(
                 total_seconds=time.perf_counter() - turn_started,
             )
             return
+        _set_gui_status(runtime, "speaking", "正在播报")
         from app.voice.speech_text import prepare_speech_text  # noqa: WPS433
 
         speech_text = prepare_speech_text(
@@ -1161,6 +1196,26 @@ async def _resume_music_after_speech(runtime: Any, session_id: str) -> None:
         await runtime.orchestrator.music_service.resume_after_voice_reply(session_id)
     except Exception as exc:  # noqa: BLE001
         logger.debug("could not resume music after voice reply: %s", exc)
+
+
+def _set_gui_status(runtime: Any, value: str, message: str = "") -> None:
+    """Publish optional UI state without coupling the CLI to a GUI toolkit."""
+    reporter = getattr(runtime, "gui_event_reporter", None)
+    if isinstance(reporter, VoiceGuiEventReporter):
+        reporter.status(value, message=message)
+
+
+def _set_gui_transcript(runtime: Any, text: str) -> None:
+    reporter = getattr(runtime, "gui_event_reporter", None)
+    if isinstance(reporter, VoiceGuiEventReporter):
+        reporter.transcript(text)
+
+
+def _close_gui_reporter(runtime: Any) -> None:
+    reporter = getattr(runtime, "gui_event_reporter", None)
+    if isinstance(reporter, VoiceGuiEventReporter):
+        reporter.status("stopped", message="语音助手已停止")
+        reporter.close()
 
 
 async def _speak_reply(

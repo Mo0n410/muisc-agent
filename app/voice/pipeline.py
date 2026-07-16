@@ -78,6 +78,7 @@ class VoicePipeline:
         endpoint_preroll_ms: int = 400,
         recordings_directory: Path | None = None,
         save_processed_recordings: bool = True,
+        on_input_level: Callable[[float], None] | None = None,
     ) -> None:
         if capture_sample_rate <= 0:
             raise ValueError(f"capture_sample_rate must be > 0, got {capture_sample_rate}")
@@ -114,6 +115,7 @@ class VoicePipeline:
         self._endpoint_preroll_ms = endpoint_preroll_ms
         self._recordings_directory = recordings_directory
         self._save_processed_recordings = bool(save_processed_recordings)
+        self._on_input_level = on_input_level
         self._last_recording_path: Path | None = None
         self._last_timing = VoicePipelineTiming()
         self._last_endpoint_speech_detected = False
@@ -205,6 +207,8 @@ class VoicePipeline:
                 # barge-in-only controls are absent unless actively requested.
                 if on_endpoint_speech_started is not None:
                     endpoint_kwargs["on_speech_start"] = on_endpoint_speech_started
+                if self._on_input_level is not None:
+                    endpoint_kwargs["on_level"] = self._on_input_level
                 if endpoint_stop_event is not None:
                     endpoint_kwargs["stop_event"] = endpoint_stop_event
                 raw_buffer = await endpoint_capture(**endpoint_kwargs)

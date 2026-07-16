@@ -56,6 +56,7 @@ class AudioRecorder(Protocol):
         chunk_ms: int,
         preroll_ms: int,
         on_speech_start: Callable[[], None] | None = None,
+        on_level: Callable[[float], None] | None = None,
         stop_event: Event | None = None,
     ) -> AudioBuffer: ...
 
@@ -250,6 +251,7 @@ class SoundDeviceRecorder:
         chunk_ms: int,
         preroll_ms: int,
         on_speech_start: Callable[[], None] | None = None,
+        on_level: Callable[[float], None] | None = None,
         stop_event: Event | None = None,
     ) -> AudioBuffer:
         """Capture one utterance using lightweight real-time endpointing.
@@ -364,6 +366,11 @@ class SoundDeviceRecorder:
                         # keep low-level tail noise from being amplified into
                         # apparent continuing speech.
                         rms = self._preprocessor.endpoint_rms()
+                        if on_level is not None:
+                            try:
+                                on_level(rms)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning("microphone level callback failed: %s", exc)
                         threshold = self._preprocessor.speech_threshold(
                             energy_threshold, noise_multiplier=noise_multiplier
                         )

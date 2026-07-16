@@ -78,6 +78,13 @@ MiniMax TTS，实际混音帧作为 AEC reference。播报中确认近讲开口�
 当前进程上下文和 SQLite 中同一 `user_id/session_id` 最近 20 首实际播放，重启后也不得反复选择榜单第一首。
 语音路径可将已确认的“播播放音乐”归一为“播放音乐”，不得修改键盘文本。
 
+本地可视化反馈窗口位于 `app.voice_gui`：使用 macOS AppKit 创建小型“声场”窗口，点击后启动现有的
+`app.voice_cli --continuous` 子进程并自动开始监听。窗口不重复占用音频设备；它通过仅在 GUI 子进程中启用的
+stdout 事件读取 endpointing 的真实麦克风 RMS 和连续模式统一 mixer 的真实扬声器 RMS。可使用
+`/usr/bin/python3 -m app.voice_gui` 启动，实际语音子进程优先使用项目 `.venv/bin/python`。
+窗口的输入/输出菜单来自同一语音环境的 PortAudio 设备枚举，选择值只在下一次连续会话启动时通过
+`--device` / `--output-device` 生效；不得在活动 AEC/mixer 会话中热切换设备。
+
 ## 不可违反的业务约束
 
 - Gemini 只负责闲聊和语言理解；所有带音乐内容的播放请求由它选择声明的受限工具，确定性控制（暂停、继续、上一/下一首、音量、序号选择、历史查询）保持本地直达。不得虚构播放、暂停、记忆写入等动作；真实动作必须由本地 Orchestrator/工具链执行，模型不能接触 MPV、URL、shell 或 user/session ID。

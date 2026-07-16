@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     # PortAudio accepts either a stable device name or a transient device
     # index. Prefer a name in .env because indices may change after reconnects.
     voice_input_device: int | str | None = Field(default=None)
+    voice_output_device: int | str | None = Field(default=None)
     voice_capture_sample_rate: int = Field(default=24000, gt=0)
     voice_asr_sample_rate: int = Field(default=16000, gt=0)
     voice_channels: int = Field(default=1, ge=1)

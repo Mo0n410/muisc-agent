@@ -329,8 +329,11 @@ class VoiceAudioCoordinator:
         *,
         tts_sample_rate: int,
         sample_rate: int = 48000,
+        output_device: int | str | None = None,
+        on_output_level: Callable[[float], None] | None = None,
     ) -> None:
         self.sample_rate = int(sample_rate)
+        self._output_device = output_device
         self.mixer = AudioFrameMixer(sample_rate=self.sample_rate)
         self._tts_adapter = TtsFrameAdapter(
             input_sample_rate=tts_sample_rate, output_sample_rate=self.sample_rate
@@ -341,6 +344,7 @@ class VoiceAudioCoordinator:
         self._music_render_enabled = False
         self._tts_render_enabled = False
         self._output_xruns = 0
+        self._on_output_level = on_output_level
 
     def start(self) -> None:
         if self._stream is not None:
@@ -351,7 +355,7 @@ class VoiceAudioCoordinator:
             raise RuntimeError("sounddevice is required for coordinated audio output") from exc
         try:
             sd.check_output_settings(
-                device=None,
+                device=self._output_device,
                 samplerate=self.sample_rate,
                 channels=2,
                 dtype="int16",
@@ -378,6 +382,7 @@ class VoiceAudioCoordinator:
 
         self._stream = sd.RawOutputStream(
             samplerate=self.sample_rate,
+            device=self._output_device,
             channels=2,
             dtype="int16",
             blocksize=output_frames,
@@ -401,11 +406,20 @@ class VoiceAudioCoordinator:
         if self._tts_cancel_event is not None and self._tts_cancel_event.is_set():
             self.mixer.tts.clear()
             self._tts_render_enabled = False
-        return self.mixer.render_block(
+        mixed = self.mixer.render_block(
             frame_count,
             include_music=self._music_render_enabled,
             include_tts=self._tts_render_enabled,
         )
+        if self._on_output_level is not None and mixed:
+            try:
+                samples = np.frombuffer(mixed, dtype="<i2").astype(np.float32)
+                level = float(np.sqrt(np.mean(samples * samples)) / 32768.0)
+                self._on_output_level(level)
+            except Exception:
+                # A display-only meter must never interrupt speaker output.
+                pass
+        return mixed
 
     def submit_tts_pcm(self, pcm: bytes) -> None:
         for frame in self._tts_adapter.feed(pcm):

@@ -240,6 +240,24 @@ CLI 命令：
 python -m app.voice_cli --continuous
 ```
 
+### 原生语音窗口
+
+macOS 可使用一个小型原生窗口启动现有的连续语音助手。窗口不单独占用音频设备：它启动
+`app.voice_cli --continuous`，监听同一条麦克风输入与统一 mixer 扬声器输出，并将真实音量
+渲染为声场动画。
+
+启动前可在窗口内选择麦克风与扬声器；所选设备在下一次点击“启动连续语音”时传入连续模式。窗口会显示
+最新识别文本，设备切换不会中断已在运行的 AEC/混音会话。
+
+```bash
+/usr/bin/python3 -m app.voice_gui
+```
+
+系统 Python 只作为原生 AppKit 窗口的启动器；窗口首次启动时用 macOS `clang` 编译到 `/tmp`，
+不依赖 Tk。实际语音子进程优先使用项目 `.venv/bin/python`，其次使用
+`~/venvs/music-agent-phase2/bin/python`。如有自定义环境，可设置
+`MUSIC_AGENT_VOICE_PYTHON=/path/to/python` 后再启动窗口。
+
 该模式不使用唤醒词。模型和运行时初始化完成后，按一次空回车，助手播放一次开始提示音，随后持续执行：
 
 ```text
