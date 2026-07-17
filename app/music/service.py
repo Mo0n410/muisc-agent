@@ -229,10 +229,11 @@ class MusicService:
             unique.append(track)
 
         url_started = time.perf_counter()
-        checked = await asyncio.gather(
-            *(self._with_playable_url(track) for track in unique[:12])
+        playable = await self._verify_playable_candidates(
+            unique[:12],
+            limit=limit,
+            preserve_order=False,
         )
-        playable = [track for track in checked if track is not None][:limit]
         logger.info(
             "Music URL verification completed: operation=catalog_browse elapsed=%.3fs candidates=%d",
             time.perf_counter() - url_started,
@@ -357,10 +358,62 @@ class MusicService:
 
         # URL checks are independent network calls. Bound the fan-out so a
         # large upstream playlist cannot turn one recommendation into a burst.
-        checked = await asyncio.gather(
-            *(self._with_playable_url(track) for track in filtered[:12])
+        return await self._verify_playable_candidates(
+            filtered[:12],
+            limit=limit,
+            preserve_order=True,
         )
-        return [track for track in checked if track is not None][:limit]
+
+    async def _verify_playable_candidates(
+        self,
+        candidates: list[TrackDTO],
+        *,
+        limit: int,
+        preserve_order: bool,
+    ) -> list[TrackDTO]:
+        """Verify URLs concurrently and cancel requests no longer needed.
+
+        Single-song playback keeps the provider's candidate order, while a
+        catalog only needs enough verified entries for opaque model refs and
+        can accept them as soon as they arrive.
+        """
+        if limit <= 0 or not candidates:
+            return []
+        tasks = [asyncio.create_task(self._with_playable_url(track)) for track in candidates]
+        selected: list[TrackDTO] = []
+        try:
+            if preserve_order:
+                pending = set(tasks)
+                completed: dict[int, TrackDTO | None] = {}
+                next_index = 0
+                while pending:
+                    done, pending = await asyncio.wait(
+                        pending,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    for task in done:
+                        completed[tasks.index(task)] = task.result()
+                    while next_index in completed:
+                        track = completed.pop(next_index)
+                        next_index += 1
+                        if track is not None:
+                            selected.append(track)
+                            if len(selected) >= limit:
+                                return selected
+            else:
+                for task in asyncio.as_completed(tasks):
+                    track = await task
+                    if track is None:
+                        continue
+                    selected.append(track)
+                    if len(selected) >= limit:
+                        return selected
+            return selected
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
 
     async def find_playable_recommendation_alternatives(
         self,

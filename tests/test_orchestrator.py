@@ -191,6 +191,7 @@ async def test_bare_change_uses_one_local_catalog_retrieval_without_an_llm_call(
     assert changed.reply == "正在播放：稻香"
     assert len(llm.tool_requests) == 1
     assert [action[0] for action in player.actions] == ["play", "play"]
+    provider.recommendation_candidates.assert_awaited_once_with("流行", limit=12)
 
 
 @pytest.mark.asyncio

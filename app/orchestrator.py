@@ -1497,10 +1497,25 @@ class Orchestrator:
 
         is_scene_scope = scope is not None and scope.kind == "scene"
         category = scope.category if is_scene_scope else "流行"
-        catalog: dict[str, TrackDTO] = {}
-        await self._append_catalog_retrieval(catalog, "browse", category)
-        if not catalog and not is_scene_scope:
-            playback = await self._music.snapshot_dto(session_id)
+        playback = await self._music.snapshot_dto(session_id)
+        tracks = await self._music.curated_recommendation_tracks(
+            category,
+            limit=1,
+            exclude_track=playback.current_track,
+            exclude_tracks=self._recent_playback_exclusions(user_id, session_id),
+        )
+        if tracks:
+            return await self._play_recommendation_immediately(
+                user_id,
+                session_id,
+                tracks[0],
+                scope=(
+                    ActiveMusicScope(kind="scene", category=category)
+                    if is_scene_scope
+                    else ActiveMusicScope(kind="generic")
+                ),
+            )
+        if not is_scene_scope:
             fallback = await self._music.find_playable_alternative(
                 session_id,
                 exclude_track=playback.current_track,
@@ -1513,13 +1528,11 @@ class Orchestrator:
                     fallback,
                     scope=ActiveMusicScope(kind="generic"),
                 )
-        reply, tracks, playback, _ = await self._play_catalog_change_fallback(
-            user_id,
-            session_id,
-            catalog,
-            ActiveMusicScope(kind="scene", category=category),
+        return (
+            "暂时没有找到不同的可播放歌曲，请稍后再试。",
+            [],
+            await self._music.snapshot_dto(session_id),
         )
-        return reply, tracks, playback
 
     async def _execute_music_tool_call(
         self,

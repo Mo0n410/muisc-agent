@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from unittest.mock import AsyncMock
 
@@ -213,6 +214,38 @@ async def test_curated_recommendation_tracks_verify_urls_and_skip_session_refere
     assert [track.name for track in tracks] == ["新歌", "另一首"]
     provider.recommendation_candidates.assert_awaited_once_with("华语", limit=12)
     assert all(track.playable_url for track in tracks)
+
+
+@pytest.mark.asyncio
+async def test_single_curated_recommendation_cancels_slower_url_checks() -> None:
+    provider = MockMusicProvider(playable_url="")
+    slow_started = asyncio.Event()
+    slow_cancelled = asyncio.Event()
+
+    async def get_playable_url(track_id: str) -> str | None:
+        if track_id == "slow":
+            slow_started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                slow_cancelled.set()
+                raise
+        await slow_started.wait()
+        return "http://example/audio.mp3"
+
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=[
+            TrackDTO(id="fast", name="优先候选", artists=["甲"]),
+            TrackDTO(id="slow", name="慢候选", artists=["乙"]),
+        ]
+    )
+    provider.get_playable_url = AsyncMock(side_effect=get_playable_url)  # type: ignore[method-assign]
+    service = MusicService(provider=provider, player=FakePlayer())
+
+    tracks = await service.curated_recommendation_tracks(None, limit=1)
+
+    assert [track.name for track in tracks] == ["优先候选"]
+    assert slow_cancelled.is_set()
 
 
 @pytest.mark.asyncio
