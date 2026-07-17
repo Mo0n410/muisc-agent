@@ -138,6 +138,8 @@ python -m app.voice_cli --continuous
 cd /Users/beyondpower/Desktop/api-enhanced
 npm install
 npm start
+# 窗口启动命令
+/usr/bin/python3 -m app.voice_gui
 ```
 
 只改文档时通常不需要跑测试；改 TTS、ducking、`voice_cli` 或录音端点逻辑时至少运行相关测试、全量测试和 `ruff check .`。真实 TTS 还需要人工听感验证；端点逻辑还需在真实麦克风环境确认起止阈值。

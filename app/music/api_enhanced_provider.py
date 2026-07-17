@@ -73,9 +73,34 @@ class ApiEnhancedMusicProvider(MusicProvider):
         *,
         headers: dict[str, str] | None = None,
     ) -> dict[str, Any]:
+        return await self._request("POST", path, payload, headers=headers)
+
+    async def _get(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("GET", path, params, headers=headers)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         client = await self._ensure_client()
         try:
-            response = await client.post(path, json=payload, headers=headers)
+            response = await client.request(
+                method,
+                path,
+                headers=headers,
+                json=payload if method == "POST" else None,
+                params=payload if method == "GET" else None,
+            )
         except httpx.HTTPError as exc:
             raise MusicProviderError(f"music api unreachable: {exc}") from exc
         if response.status_code < 200 or response.status_code >= 300:
@@ -115,7 +140,9 @@ class ApiEnhancedMusicProvider(MusicProvider):
     async def get_playable_url(self, track_id: str) -> str | None:
         if not track_id:
             return None
-        data = await self._post(
+        # api-enhanced accepts this endpoint over both methods, but its xeapi
+        # handler currently returns a business 404 for JSON POST payloads.
+        data = await self._get(
             self.SONG_URL_PATH,
             {"id": str(track_id), "level": self.DEFAULT_LEVEL},
             headers=self._CACHE_BYPASS_HEADERS,

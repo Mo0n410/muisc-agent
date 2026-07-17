@@ -234,6 +234,8 @@ async def test_browse_catalog_returns_only_verified_tracks_without_changing_play
     assert [track.name for track in tracks] == ["可播放"]
     assert (await service.snapshot_dto("s1")).status == STATUS_IDLE
     provider.recommendation_candidates.assert_awaited_once_with("轻音乐", limit=40)
+    assert "Music provider browse completed: elapsed=" in caplog.text
+    assert "Music URL verification completed: operation=catalog_browse elapsed=" in caplog.text
     assert "source=browse metadata_matches=2 playable_candidates=1" in caplog.text
 
 

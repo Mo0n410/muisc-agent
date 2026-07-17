@@ -140,12 +140,16 @@ async def test_search_non_200_returns_empty_list(
 @pytest.mark.asyncio
 async def test_get_playable_url_returns_url(provider: ApiEnhancedMusicProvider) -> None:
     with respx.mock(base_url="http://api.test") as router:
-        route = router.post("/song/url/v1").mock(
+        route = router.get("/song/url/v1").mock(
             return_value=Response(200, json=SONG_URL_PAYLOAD)
         )
         url = await provider.get_playable_url("210049")
     assert route.called
     assert route.calls[0].request.headers["x-apicache-bypass"] == "1"
+    assert dict(route.calls[0].request.url.params) == {
+        "id": "210049",
+        "level": "standard",
+    }
     assert url == "http://m802.music.126.net/example/sample.mp3"
 
 
@@ -197,7 +201,7 @@ async def test_get_playable_url_rejects_a_response_for_another_track(
         "data": [{**SONG_URL_PAYLOAD["data"][0], "id": 210050}],
     }
     with respx.mock(base_url="http://api.test") as router:
-        router.post("/song/url/v1").mock(return_value=Response(200, json=payload))
+        router.get("/song/url/v1").mock(return_value=Response(200, json=payload))
         url = await provider.get_playable_url("210049")
     assert url is None
 
@@ -208,7 +212,7 @@ async def test_get_playable_url_returns_none_when_missing(
 ) -> None:
     payload = {"code": 200, "data": [{"id": 1, "code": 200, "url": None}]}
     with respx.mock(base_url="http://api.test") as router:
-        router.post("/song/url/v1").mock(return_value=Response(200, json=payload))
+        router.get("/song/url/v1").mock(return_value=Response(200, json=payload))
         url = await provider.get_playable_url("1")
     assert url is None
 

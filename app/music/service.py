@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from dataclasses import dataclass, field
 from enum import Enum
 
@@ -116,7 +117,13 @@ class MusicService:
         state, lock = await self._state_for(session_id)
         async with lock:
             try:
+                search_started = time.perf_counter()
                 tracks = await self._provider.search(query, limit=limit)
+                logger.info(
+                    "Music provider search completed: operation=search elapsed=%.3fs results=%d",
+                    time.perf_counter() - search_started,
+                    len(tracks),
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("provider.search failed: %s", exc)
                 state.last_error = str(exc)
@@ -148,13 +155,20 @@ class MusicService:
         model; playable URLs never leave this service.
         """
         try:
+            search_started = time.perf_counter()
             matches = await self._provider.search(query, limit=max(1, min(limit, 20)))
+            logger.info(
+                "Music provider search completed: operation=catalog_search elapsed=%.3fs results=%d",
+                time.perf_counter() - search_started,
+                len(matches),
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("provider.search failed during catalog search: %s", exc)
             return []
 
         playable: list[TrackDTO] = []
         seen_ids: set[str] = set()
+        url_started = time.perf_counter()
         for track in matches:
             if not track.id or track.id in seen_ids:
                 continue
@@ -168,6 +182,11 @@ class MusicService:
                     continue
             if url:
                 playable.append(track.model_copy(update={"playable_url": url}))
+        logger.info(
+            "Music URL verification completed: operation=catalog_search elapsed=%.3fs candidates=%d",
+            time.perf_counter() - url_started,
+            len(playable),
+        )
         logger.info(
             "Catalog search completed: source=search metadata_matches=%d "
             "playable_candidates=%d",
@@ -188,8 +207,14 @@ class MusicService:
         if limit <= 0:
             return []
         try:
+            browse_started = time.perf_counter()
             candidates = await self._provider.recommendation_candidates(
                 category, limit=max(12, min(limit * 4, 50))
+            )
+            logger.info(
+                "Music provider browse completed: elapsed=%.3fs results=%d",
+                time.perf_counter() - browse_started,
+                len(candidates),
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("provider catalog browse failed: %s", exc)
@@ -203,10 +228,16 @@ class MusicService:
             seen_ids.add(track.id)
             unique.append(track)
 
+        url_started = time.perf_counter()
         checked = await asyncio.gather(
             *(self._with_playable_url(track) for track in unique[:12])
         )
         playable = [track for track in checked if track is not None][:limit]
+        logger.info(
+            "Music URL verification completed: operation=catalog_browse elapsed=%.3fs candidates=%d",
+            time.perf_counter() - url_started,
+            len(playable),
+        )
         logger.info(
             "Catalog search completed: source=browse metadata_matches=%d "
             "playable_candidates=%d",
@@ -447,7 +478,13 @@ class MusicService:
         url = track.playable_url
         if not url:
             try:
+                url_started = time.perf_counter()
                 url = await self._provider.get_playable_url(track.id)
+                logger.info(
+                    "Music URL lookup completed: operation=play elapsed=%.3fs found=%s",
+                    time.perf_counter() - url_started,
+                    bool(url),
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "provider.get_playable_url failed resolving recommendation: %s",
@@ -595,8 +632,14 @@ class MusicService:
                     tracks = list(state.search_results)
                 else:
                     try:
+                        search_started = time.perf_counter()
                         tracks = await self._provider.search(
                             query, limit=10
+                        )
+                        logger.info(
+                            "Music provider search completed: operation=play elapsed=%.3fs results=%d",
+                            time.perf_counter() - search_started,
+                            len(tracks),
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("provider.search failed during play: %s", exc)
@@ -1041,7 +1084,12 @@ class MusicService:
             return PlayResult(reply=reply, playback=self.snapshot(state))
 
         try:
+            player_started = time.perf_counter()
             await self._player.play(url, state.volume)
+            logger.info(
+                "MPV play request completed: elapsed=%.3fs",
+                time.perf_counter() - player_started,
+            )
         except PlayerError as exc:
             return PlayResult(reply=str(exc), playback=self.snapshot(state))
         except Exception as exc:  # noqa: BLE001

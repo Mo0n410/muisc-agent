@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 
@@ -77,6 +78,15 @@ def _record_llm_invocation(mode: str) -> None:
     count = _TURN_LLM_CALLS.get() + 1
     _TURN_LLM_CALLS.set(count)
     logger.info("LLM invoked: mode=%s call=%d", mode, count)
+
+
+def _record_llm_completion(mode: str, started_at: float) -> None:
+    """Log the wall time of one model request without exposing its payload."""
+    logger.info(
+        "LLM completed: mode=%s elapsed=%.3fs",
+        mode,
+        time.perf_counter() - started_at,
+    )
 
 
 # Anchored at the start of the reply (optionally after a short ack
@@ -241,11 +251,17 @@ class Orchestrator:
                 user_id, session_id, clean_text, history
             )
         elif is_change_track:
-            reply, tracks, playback, tool_intent = await self._handle_music_tool_request(
-                user_id, session_id, clean_text, history
-            )
-            if tool_intent is not None:
-                intent = Intent(type=tool_intent, raw_text=clean_text)
+            if self._is_scope_inheriting_change_request(clean_text):
+                intent = Intent(type=IntentType.PLAY, raw_text=clean_text)
+                reply, tracks, playback = await self._handle_unqualified_change_track(
+                    user_id, session_id
+                )
+            else:
+                reply, tracks, playback, tool_intent = await self._handle_music_tool_request(
+                    user_id, session_id, clean_text, history
+                )
+                if tool_intent is not None:
+                    intent = Intent(type=tool_intent, raw_text=clean_text)
         elif is_confirmation:
             pending = self._pending_recommendations.get(session_id)
             if pending and len(pending) == 1:
@@ -559,7 +575,7 @@ class Orchestrator:
             return False
         return bool(
             re.fullmatch(
-                r"(?:换一首|换首歌?|换个歌|换歌|再来一首|再换一首|另一首)(?:别的|另一首)?",
+                r"(?:换一首歌?|换首歌?|换个歌|换歌|再来一首|再换一首|另一首)(?:别的|另一首)?",
                 normalized,
             )
         )
@@ -1423,12 +1439,14 @@ class Orchestrator:
         llm_history = self._history_with_session_summary(user_id, session_id, history)
         try:
             _record_llm_invocation("music_tool")
+            llm_started = time.perf_counter()
             response = await self._llm.music_tool_call(
                 user_text=text,
                 history=llm_history,
                 preferences=preferences,
                 playback=self._tool_playback_context(session_id, playback),
             )
+            _record_llm_completion("music_tool", llm_started)
         except LLMError as exc:
             logger.warning("LLM music tool call failed: %s", exc)
             return (
@@ -1449,6 +1467,59 @@ class Orchestrator:
             preferences,
             response.tool_call,
         )
+
+    async def _handle_unqualified_change_track(
+        self, user_id: str, session_id: str
+    ) -> tuple[str, list[TrackDTO], PlaybackStateDTO]:
+        """Replace a song locally when the user supplied no new constraint."""
+        scope = self._active_music_scope_by_session.get(session_id)
+        if scope is not None and scope.kind in {"artist", "artist_title"}:
+            artist = (scope.artist or "").strip()
+            if artist:
+                result = await self._music.play(
+                    session_id,
+                    query=artist,
+                    request_kind=MusicRequestKind.ARTIST_PLAY,
+                    exclude_current=True,
+                    excluded_track_ids={
+                        track.id
+                        for track in self._played_tracks_by_session.get(session_id, [])
+                        if track.id
+                    },
+                )
+                self._record_playback(
+                    user_id=user_id,
+                    session_id=session_id,
+                    result=result,
+                    scope=ActiveMusicScope(kind="artist", artist=artist),
+                )
+                return result.reply, result.tracks, result.playback
+
+        is_scene_scope = scope is not None and scope.kind == "scene"
+        category = scope.category if is_scene_scope else "流行"
+        catalog: dict[str, TrackDTO] = {}
+        await self._append_catalog_retrieval(catalog, "browse", category)
+        if not catalog and not is_scene_scope:
+            playback = await self._music.snapshot_dto(session_id)
+            fallback = await self._music.find_playable_alternative(
+                session_id,
+                exclude_track=playback.current_track,
+                exclude_tracks=self._recent_playback_exclusions(user_id, session_id),
+            )
+            if fallback is not None:
+                return await self._play_recommendation_immediately(
+                    user_id,
+                    session_id,
+                    fallback,
+                    scope=ActiveMusicScope(kind="generic"),
+                )
+        reply, tracks, playback, _ = await self._play_catalog_change_fallback(
+            user_id,
+            session_id,
+            catalog,
+            ActiveMusicScope(kind="scene", category=category),
+        )
+        return reply, tracks, playback
 
     async def _execute_music_tool_call(
         self,
@@ -1670,12 +1741,14 @@ class Orchestrator:
             )
             try:
                 _record_llm_invocation("catalog_selection")
+                llm_started = time.perf_counter()
                 response = await self._llm.music_tool_call(
                     user_text=continuation,
                     history=history,
                     preferences=preferences,
                     playback=self._tool_playback_context(session_id, playback),
                 )
+                _record_llm_completion("catalog_selection", llm_started)
             except LLMError as exc:
                 logger.warning("LLM catalog selection failed: %s", exc)
                 return (
@@ -1909,12 +1982,14 @@ class Orchestrator:
             )
             try:
                 _record_llm_invocation("music_tool_retry")
+                llm_started = time.perf_counter()
                 retry = await self._llm.music_tool_call(
                     user_text=retry_text,
                     history=history,
                     preferences=preferences,
                     playback=self._tool_playback_context(session_id, playback),
                 )
+                _record_llm_completion("music_tool_retry", llm_started)
             except LLMError as exc:
                 logger.warning("LLM recommendation retry failed: %s", exc)
                 break
@@ -2016,11 +2091,13 @@ class Orchestrator:
         llm_history = self._history_with_session_summary(user_id, session_id, history)
         try:
             _record_llm_invocation("chat")
+            llm_started = time.perf_counter()
             reply = await self._llm.chat(
                 user_text=text,
                 history=llm_history,
                 preferences=preferences,
             )
+            _record_llm_completion("chat", llm_started)
         except LLMError as exc:
             logger.warning("LLM call failed: %s", exc)
             reply = "聊天服务暂时不可用，但你仍可以让我搜索或播放音乐。"

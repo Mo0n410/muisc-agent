@@ -162,10 +162,10 @@ async def test_catalog_selection_rejects_fabricated_or_duplicate_refs(
 
 
 @pytest.mark.asyncio
-async def test_bare_change_uses_local_catalog_fallback_after_second_retrieval(
+async def test_bare_change_uses_one_local_catalog_retrieval_without_an_llm_call(
     temp_db_path: Path,
 ) -> None:
-    """A bare change must not wait for a third model call after two lookups."""
+    """A bare change starts a verified replacement without model latency."""
     db = Database(temp_db_path)
     db.initialize()
     llm = ToolCallingLLM(
@@ -173,9 +173,7 @@ async def test_bare_change_uses_local_catalog_fallback_after_second_retrieval(
             MusicToolCall(
                 name="play_song",
                 arguments={"query": "晴天", "track_name": "晴天"},
-            ),
-            MusicToolCall(name="browse_catalog", arguments={"category": "流行"}),
-            MusicToolCall(name="browse_catalog", arguments={"category": "流行"}),
+            )
         ]
     )
     orch, player, _ = _build_orchestrator(db, llm=llm)
@@ -185,13 +183,13 @@ async def test_bare_change_uses_local_catalog_fallback_after_second_retrieval(
     )
 
     await orch.handle("u1", "s1", "播放晴天")
-    changed = await orch.handle("u1", "s1", "换一首")
+    changed = await orch.handle("u1", "s1", "换一首歌")
 
     assert changed.intent.type == IntentType.PLAY
     assert changed.playback.current_track is not None
     assert changed.playback.current_track.name == "稻香"
     assert changed.reply == "正在播放：稻香"
-    assert len(llm.tool_requests) == 3
+    assert len(llm.tool_requests) == 1
     assert [action[0] for action in player.actions] == ["play", "play"]
 
 
@@ -331,6 +329,7 @@ async def test_turn_log_reports_whether_llm_was_invoked(
     with caplog.at_level(logging.INFO, logger="app.orchestrator"):
         await orch.handle("u1", "s1", "你好")
     assert any("LLM invoked: mode=chat call=1" in record.message for record in caplog.records)
+    assert any("LLM completed: mode=chat elapsed=" in record.message for record in caplog.records)
     assert any(
         "Turn completed: intent=chat llm_invoked=True llm_calls=1" in record.message
         for record in caplog.records
@@ -495,13 +494,7 @@ async def test_bare_change_inherits_successful_artist_scope_and_skips_current_tr
     db = Database(temp_db_path)
     db.initialize()
     llm = ToolCallingLLM(
-        [
-            MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"}),
-            MusicToolCall(
-                name="play_artist",
-                arguments={"artist": "周杰伦", "exclude_current": True},
-            ),
-        ]
+        [MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"})]
     )
     orch, player, _ = _build_orchestrator(db, llm=llm)
 
@@ -512,34 +505,29 @@ async def test_bare_change_inherits_successful_artist_scope_and_skips_current_tr
     assert first.playback.current_track.name == "晴天"
     assert changed.playback.current_track is not None
     assert changed.playback.current_track.name == "稻香"
-    assert llm.tool_requests[1]["playback"]["active_request_scope"] == {
-        "kind": "artist",
-        "artist": "周杰伦",
-    }
+    assert len(llm.tool_requests) == 1
     assert [action[0] for action in player.actions] == ["play", "play"]
 
 
 @pytest.mark.asyncio
-async def test_bare_change_rejects_browse_outside_active_artist_scope(
+async def test_bare_change_uses_active_artist_scope_without_an_llm_call(
     temp_db_path: Path,
 ) -> None:
     db = Database(temp_db_path)
     db.initialize()
     llm = ToolCallingLLM(
-        [
-            MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"}),
-            MusicToolCall(name="browse_catalog", arguments={"category": "流行"}),
-        ]
+        [MusicToolCall(name="play_artist", arguments={"artist": "周杰伦"})]
     )
     orch, player, _ = _build_orchestrator(db, llm=llm)
 
     await orch.handle("u1", "s1", "放首周杰伦的歌")
     changed = await orch.handle("u1", "s1", "换首别的")
 
-    assert "没有理解" in changed.reply
+    assert changed.reply == "正在播放：稻香 - 周杰伦"
     assert changed.playback.current_track is not None
-    assert changed.playback.current_track.name == "晴天"
-    assert [action[0] for action in player.actions] == ["play"]
+    assert changed.playback.current_track.name == "稻香"
+    assert len(llm.tool_requests) == 1
+    assert [action[0] for action in player.actions] == ["play", "play"]
 
 
 @pytest.mark.asyncio
@@ -1707,12 +1695,18 @@ async def test_change_track_starts_a_different_recommendation_immediately(
     db = Database(temp_db_path)
     db.initialize()
 
-    class RecommendingLLM(FakeChatLLM):
-        async def chat(self, user_text, history, preferences):
-            assert user_text == "换一首"
-            return "我推荐周杰伦的《晴天》；或者《稻香》也不错。"
-
-    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    llm = ToolCallingLLM(
+        [
+            MusicToolCall(
+                name="play_song", arguments={"query": "晴天", "track_name": "晴天"}
+            )
+        ]
+    )
+    orch, player, _ = _build_orchestrator(db, llm=llm)
+    provider = orch._music._provider  # type: ignore[attr-defined]
+    provider.recommendation_candidates = AsyncMock(  # type: ignore[method-assign]
+        return_value=list(provider._catalog)
+    )
     await orch.handle("u1", "s1", "播放晴天")
 
     changed = await orch.handle("u1", "s1", "换一首")
@@ -1722,34 +1716,30 @@ async def test_change_track_starts_a_different_recommendation_immediately(
     assert changed.playback.current_track.name == "稻香"
     assert changed.reply.startswith("正在播放：稻香")
     assert "播放第一首" not in changed.reply
+    assert len(llm.tool_requests) == 1
     assert [action[0] for action in player.actions].count("play") == 2
     rows = db.fetchall("SELECT track_name FROM playback_history ORDER BY id")
     assert [row["track_name"] for row in rows] == ["晴天", "稻香"]
 
 
 @pytest.mark.asyncio
-async def test_change_track_does_not_replace_an_unavailable_explicit_tool_song(
+async def test_change_track_does_not_depend_on_an_unavailable_model_candidate(
     temp_db_path: Path,
 ) -> None:
     """An explicit unavailable tool request cannot silently change song."""
     db = Database(temp_db_path)
     db.initialize()
 
-    class RecommendingLLM(FakeChatLLM):
-        async def chat(self, user_text, history, preferences):
-            assert user_text == "换一首"
-            return "我推荐陈奕迅的《不存在》。"
-
-    orch, player, _ = _build_orchestrator(db, llm=RecommendingLLM())
+    orch, player, _ = _build_orchestrator(db)
     await orch.handle("u1", "s1", "播放晴天")
 
     changed = await orch.handle("u1", "s1", "换一首")
 
     assert changed.intent.type == IntentType.PLAY
     assert changed.playback.current_track is not None
-    assert changed.playback.current_track.name == "晴天"
-    assert "没有找到" in changed.reply
-    assert [action[0] for action in player.actions].count("play") == 1
+    assert changed.playback.current_track.name == "稻香"
+    assert changed.reply.startswith("正在播放：稻香")
+    assert [action[0] for action in player.actions].count("play") == 2
 
 
 @pytest.mark.asyncio
