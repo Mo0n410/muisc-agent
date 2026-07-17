@@ -1,8 +1,15 @@
-# Music Assistant (Phase 1)
+# Music Assistant
 
-A Mac mini terminal Chinese music assistant. Phase 1 is text-only: users type
-natural-language Chinese to chat, search, play, control playback, and persist
-music preferences.
+面向 macOS 的本地中文音乐语音助手。项目已推进至阶段四：除文本聊天、搜索、播放控制与持久化偏好外，
+还支持麦克风端点检测、FSMN-VAD、SenseVoiceSmall ASR、MiniMax 流式 TTS、音乐 ducking，以及带
+AEC 与播报打断的连续语音模式。
+
+核心链路：
+
+```text
+文本或麦克风输入 -> 本地规则路由 / Gemini 受限工具调用
+-> 网易云 API -> MPV 播放 -> SQLite 记忆
+```
 
 ## 阶段一目标
 
@@ -31,10 +38,10 @@ music preferences.
   `删除全部偏好` / `什么都别记了` 都会作为普通 CHAT 处理。
 - 完整的记忆查询、批量删除和管理属于阶段三。
 
-## 阶段一范围之外
+## 当前限制
 
 - 用户登录 / Cookie 管理 / VIP 解锁。
-- ASR / TTS / GUI / 唤醒词。
+- 唤醒词、流式 ASR 与浏览器端界面。
 - 地瓜 X5 部署。
 - 一句话清空所有偏好。
 - Redis / PostgreSQL / Docker / LangChain / LlamaIndex。
@@ -44,7 +51,7 @@ music preferences.
 
 - Python 3.11+（开发机为 macOS + Python 3.14）。
 - mpv: `brew install mpv`。
-- 可选：本机或局域网跑一个 `neteasecloudmusicapienhanced/api-enhanced` 实例（默认 `MUSIC_API_BASE_URL=http://127.0.0.1:3000`）。
+- 可选：本机或局域网运行 `api-enhanced` 服务（默认 `MUSIC_API_BASE_URL=http://127.0.0.1:3000`）。
 
 ## 安装
 
@@ -53,7 +60,22 @@ cd music-agent
 python3 -m venv .venv
 source .venv/bin/activate
 pip install -e ".[dev]"
+# 使用麦克风、ASR、AEC 或语音窗口时：
+pip install -e ".[dev,voice]"
 ```
+
+### 网易云 API 服务
+
+本仓库的 music-agent 历史位于 `master`、`phase2-voice`、`phase-3-conversation-memory` 与
+`phase-4-audio-engineering` 分支；网易云 API 服务的完整历史位于独立的 `api-enhanced` 分支。
+
+```bash
+git switch api-enhanced
+npm install
+npm start
+```
+
+服务默认监听 `http://127.0.0.1:3000`。切回音乐助手开发分支后，再按下方说明启动 Python 应用。
 
 ## 配置
 
