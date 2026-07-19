@@ -6,15 +6,16 @@ import signal
 import sys
 import uuid
 
-from app.builders import build_llm, build_music_provider, build_player
-from app.config import get_settings
-from app.db import Database
-from app.intent_router import IntentRouter
-from app.music.player import AudioPlayer, PlayerError
-from app.music.service import MusicService
-from app.orchestrator import Orchestrator
-from app.repositories.conversation_repository import ConversationRepository
-from app.repositories.preference_repository import PreferenceRepository
+from app.cli_format import format_playback_state
+from app.music.player import PlayerError
+from app.runtime import ApplicationRuntime, build_application_runtime
+
+# Exit code for startup failures (mpv missing, db init, provider
+# build, settings invalid, etc.). Distinct from EXIT_RUNTIME in
+# FastAPI / voice_cli to keep the surface coherent.
+EXIT_OK = 0
+EXIT_STARTUP_ERROR = 2
+
 
 HELP_TEXT = """可用命令：
   /help           显示此帮助
@@ -24,45 +25,40 @@ HELP_TEXT = """可用命令：
 直接输入文字即可与助手对话。"""
 
 
-def _build_orchestrator() -> tuple[Orchestrator, AudioPlayer]:
-    settings = get_settings()
-    db = Database(settings.database_absolute_path())
-    db.initialize()
-
-    provider = build_music_provider(settings)
-    player: AudioPlayer = build_player(settings)
-    llm = build_llm(settings)
-
-    service = MusicService(provider=provider, player=player, default_volume=settings.default_volume)
-    orchestrator = Orchestrator(
-        router=IntentRouter(),
-        music_service=service,
-        conversation_repo=ConversationRepository(db),
-        preference_repo=PreferenceRepository(db),
-        llm=llm,
-        max_context_messages=settings.max_context_messages,
-        max_preferences=20,
-    )
-    return orchestrator, player
-
-
 def _format_state(playback) -> str:
-    if playback is None:
-        return "当前播放状态未知。"
-    track = playback.current_track
-    if track is None:
-        return f"当前没有正在播放的歌曲（音量 {playback.volume}）。"
-    artists = ", ".join(track.artists) if track.artists else "未知歌手"
-    return (
-        f"状态：{playback.status}\n"
-        f"当前：{track.name} - {artists}\n"
-        f"队列：{len(playback.queue)} 首，当前序号 {playback.queue_index + 1 if playback.queue_index is not None else '-'}"
-        f"\n音量：{playback.volume}"
-    )
+    """Local thin wrapper kept for backwards compatibility; the real
+    implementation lives in :mod:`app.cli_format` so the voice CLI can
+    share it without importing any voice adapters.
+    """
+    return format_playback_state(playback)
+
+
+async def _build_runtime_or_exit() -> tuple[int, ApplicationRuntime | None]:
+    """Build the application runtime.
+
+    Returns ``(EXIT_OK, runtime)`` on success and
+    ``(EXIT_STARTUP_ERROR, None)`` on any startup failure. The
+    user-facing message is printed to stdout and **never** includes a
+    Python traceback — the partial cleanup of provider/player is
+    handled inside the factory itself.
+    """
+    try:
+        runtime = await build_application_runtime()
+    except Exception as exc:  # noqa: BLE001
+        # No logger.exception / exc_info=True. The factory is
+        # responsible for cleaning up any partially-constructed
+        # resources; we only render the user-visible message.
+        print(f"音乐助手启动失败：{exc}")
+        return EXIT_STARTUP_ERROR, None
+    return EXIT_OK, runtime
 
 
 async def _run_cli(args: argparse.Namespace) -> int:
-    orchestrator, player = _build_orchestrator()
+    code, runtime = await _build_runtime_or_exit()
+    if code != EXIT_OK or runtime is None:
+        return code
+
+    orchestrator = runtime.orchestrator
     user_id = args.user_id
     session_id = args.session_id or f"s-{uuid.uuid4().hex[:8]}"
 
@@ -116,13 +112,10 @@ async def _run_cli(args: argparse.Namespace) -> int:
                 continue
             print(f"助手> {response.reply}")
     finally:
-        try:
-            await player.close()
-        except Exception:  # noqa: BLE001
-            pass
+        await runtime.close()
 
     print("\n再见。")
-    return 0
+    return EXIT_OK
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -133,7 +126,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return asyncio.run(_run_cli(args))
     except KeyboardInterrupt:
-        return 0
+        return EXIT_OK
 
 
 if __name__ == "__main__":  # pragma: no cover

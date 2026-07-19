@@ -22,6 +22,16 @@ SCHEMA_STATEMENTS = (
     ON messages(session_id, id);
     """,
     """
+    CREATE TABLE IF NOT EXISTS session_summaries (
+        user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        up_to_message_id INTEGER NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (user_id, session_id)
+    );
+    """,
+    """
     CREATE TABLE IF NOT EXISTS preferences (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         user_id TEXT NOT NULL,
@@ -36,6 +46,28 @@ SCHEMA_STATEMENTS = (
     """
     CREATE INDEX IF NOT EXISTS idx_preferences_user_id
     ON preferences(user_id);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS playback_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        track_id TEXT NOT NULL,
+        track_name TEXT NOT NULL,
+        artists_json TEXT NOT NULL,
+        album TEXT,
+        duration_ms INTEGER,
+        source TEXT NOT NULL,
+        played_at TEXT NOT NULL
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_playback_history_user_played_at
+    ON playback_history(user_id, played_at DESC, id DESC);
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_playback_history_session_played_at
+    ON playback_history(session_id, played_at DESC, id DESC);
     """,
 )
 

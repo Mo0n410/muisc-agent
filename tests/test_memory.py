@@ -153,6 +153,66 @@ def test_delete_by_value_exact_match_only(temp_db_path: Path) -> None:
     assert remaining_values == ["周杰伦现场版", "最喜欢周杰伦"]
 
 
+def test_delete_legacy_compound_value_repairs_only_known_bad_tails(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "genre", "民谣，给我", "like")
+    repo.upsert("u1", "genre", "民谣，推荐一首歌", "like")
+    repo.upsert("u1", "artist", "周杰伦现场版", "like")
+
+    assert repo.delete_exact_or_legacy_compound_value("u1", "民谣") == 2
+    assert [row["value"] for row in repo.list_for_user("u1")] == ["周杰伦现场版"]
+    assert repo.delete_exact_or_legacy_compound_value("u1", "周杰伦") == 0
+    assert [row["value"] for row in repo.list_for_user("u1")] == ["周杰伦现场版"]
+
+
+def test_list_for_user_repairs_legacy_spoken_genre_without_touching_names(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    db.execute(
+        "INSERT INTO preferences (user_id, kind, value, sentiment, created_at, updated_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (
+            "u1",
+            "genre",
+            "点摇滚",
+            "like",
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:00+00:00",
+        ),
+    )
+    repo.upsert("u1", "artist", "一点周杰伦", "like")
+
+    assert repo.list_for_user("u1") == [
+        {"kind": "artist", "value": "一点周杰伦", "sentiment": "like"},
+        {"kind": "genre", "value": "摇滚", "sentiment": "like"},
+    ]
+    assert [row["value"] for row in db.fetchall("SELECT value FROM preferences ORDER BY id")] == [
+        "摇滚",
+        "一点周杰伦",
+    ]
+
+
+def test_list_for_user_repairs_legacy_genre_recommendation_tail(
+    temp_db_path: Path,
+) -> None:
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PreferenceRepository(db)
+    repo.upsert("u1", "genre", "民谣，给我推荐一首", "like")
+    repo.upsert("u1", "genre", "民谣，给我推荐几首", "like")
+
+    assert repo.list_for_user("u1") == [
+        {"kind": "genre", "value": "民谣", "sentiment": "like"}
+    ]
+
+
 def test_delete_by_value_isolates_per_user(temp_db_path: Path) -> None:
     db = Database(temp_db_path)
     db.initialize()
@@ -207,3 +267,62 @@ def test_delete_by_value_nonexistent_returns_zero(temp_db_path: Path) -> None:
     db.initialize()
     repo = PreferenceRepository(db)
     assert repo.delete_by_value("u1", "不存在") == 0
+
+
+def test_playback_history_is_user_and_session_scoped(temp_db_path: Path) -> None:
+    from app.repositories.playback_history_repository import PlaybackHistoryRepository
+    from app.schemas import TrackDTO
+
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PlaybackHistoryRepository(db)
+    track = TrackDTO(id="t1", name="晴天", artists=["周杰伦"], source="mock")
+    repo.add("u1", "s1", track)
+    repo.add("u2", "s2", track)
+
+    assert repo.recent_for_user("u1")[0]["track_name"] == "晴天"
+    assert repo.recent_for_user("u1", session_id="s2") == []
+    assert repo.recent_for_user("u2")[0]["session_id"] == "s2"
+    assert repo.recent_tracks_for_user("u1", session_id="s1") == [track]
+
+
+def test_listening_stats_uses_actual_plays_and_is_user_scoped(temp_db_path: Path) -> None:
+    from app.repositories.playback_history_repository import PlaybackHistoryRepository
+    from app.schemas import TrackDTO
+
+    db = Database(temp_db_path)
+    db.initialize()
+    repo = PlaybackHistoryRepository(db)
+    sunny_day = TrackDTO(id="t1", name="晴天", artists=["周杰伦"], source="mock")
+    rice = TrackDTO(id="t2", name="稻香", artists=["周杰伦"], source="mock")
+    decade = TrackDTO(id="t3", name="十年", artists=["陈奕迅"], source="mock")
+
+    repo.add("u1", "s1", sunny_day)
+    repo.add("u1", "s2", sunny_day)
+    repo.add("u1", "s1", rice)
+    repo.add("u1", "s1", decade)
+    repo.add("u2", "s3", decade)
+
+    stats = repo.listening_stats_for_user("u1", limit=2)
+
+    assert stats == {
+        "total_plays": 4,
+        "artists": [
+            {"name": "周杰伦", "play_count": 3},
+            {"name": "陈奕迅", "play_count": 1},
+        ],
+        "tracks": [
+            {
+                "track_id": "t1",
+                "name": "晴天",
+                "artists": ["周杰伦"],
+                "play_count": 2,
+            },
+            {
+                "track_id": "t2",
+                "name": "稻香",
+                "artists": ["周杰伦"],
+                "play_count": 1,
+            },
+        ],
+    }

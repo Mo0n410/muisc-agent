@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 
 from app.db import Database
+from app.preference_normalization import normalize_preference_value
 
 
 def _utc_now_iso() -> str:
@@ -12,6 +13,19 @@ def _utc_now_iso() -> str:
 class PreferenceRepository:
     ALLOWED_KINDS = {"artist", "genre", "general"}
     ALLOWED_SENTIMENTS = {"like", "dislike"}
+    _LEGACY_COMPOUND_REQUEST_PREFIXES = (
+        "给我",
+        "帮我",
+        "请",
+        "麻烦",
+        "推荐",
+        "安利",
+        "来首",
+        "来一首",
+        "来点",
+        "有什么",
+        "有啥",
+    )
 
     def __init__(self, db: Database) -> None:
         self._db = db
@@ -27,6 +41,8 @@ class PreferenceRepository:
             raise ValueError(f"invalid kind: {kind}")
         if sentiment not in self.ALLOWED_SENTIMENTS:
             raise ValueError(f"invalid sentiment: {sentiment}")
+        if kind == "genre":
+            value = normalize_preference_value(value)
         now = _utc_now_iso()
         existing = self._db.fetchone(
             "SELECT id, sentiment FROM preferences "
@@ -47,6 +63,7 @@ class PreferenceRepository:
             )
 
     def list_for_user(self, user_id: str, limit: int = 20) -> list[dict[str, str]]:
+        self._repair_legacy_spoken_genres(user_id)
         rows = self._db.fetchall(
             "SELECT kind, value, sentiment FROM preferences "
             "WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?",
@@ -80,6 +97,7 @@ class PreferenceRepository:
         cleaned = (value or "").strip()
         if not cleaned:
             raise ValueError("preference value must not be empty")
+        self._repair_legacy_spoken_genres(user_id)
         with self._db.connect() as conn:
             cur = conn.execute(
                 "DELETE FROM preferences WHERE user_id = ? AND value = ?",
@@ -87,3 +105,81 @@ class PreferenceRepository:
             )
             conn.commit()
             return int(cur.rowcount or 0)
+
+    def delete_exact_or_legacy_compound_value(self, user_id: str, value: str) -> int:
+        """Delete one preference plus known malformed recommendation tails.
+
+        Earlier compound parsing could store values such as ``民谣，给我``
+        or ``民谣，推荐一首歌``. This narrowly repairs those rows when the
+        user explicitly forgets ``民谣``. It intentionally does not use a
+        broad prefix match, so a real value such as ``周杰伦现场版`` remains
+        untouched when forgetting ``周杰伦``.
+        """
+        cleaned = (value or "").strip()
+        if not cleaned:
+            raise ValueError("preference value must not be empty")
+        self._repair_legacy_spoken_genres(user_id)
+
+        rows = self._db.fetchall(
+            "SELECT id, value FROM preferences WHERE user_id = ?", (user_id,)
+        )
+        ids = [
+            int(row["id"])
+            for row in rows
+            if self._matches_exact_or_legacy_compound_value(str(row["value"]), cleaned)
+        ]
+        if not ids:
+            return 0
+
+        placeholders = ", ".join("?" for _ in ids)
+        with self._db.connect() as conn:
+            cur = conn.execute(
+                f"DELETE FROM preferences WHERE user_id = ? AND id IN ({placeholders})",
+                (user_id, *ids),
+            )
+            conn.commit()
+            return int(cur.rowcount or 0)
+
+    @classmethod
+    def _matches_exact_or_legacy_compound_value(cls, stored: str, value: str) -> bool:
+        if stored == value:
+            return True
+        if not stored.startswith(value):
+            return False
+
+        suffix = stored[len(value) :]
+        if not suffix or suffix[0] not in "，,。；;：:":
+            return False
+        request_tail = suffix.lstrip("，,。；;：: \t\u3000")
+        return request_tail.startswith(cls._LEGACY_COMPOUND_REQUEST_PREFIXES)
+
+    def _repair_legacy_spoken_genres(self, user_id: str) -> None:
+        """Canonicalize old genre rows written with spoken quantity fillers."""
+        with self._db.connect() as conn:
+            rows = conn.execute(
+                "SELECT id, value, sentiment, updated_at FROM preferences "
+                "WHERE user_id = ? AND kind = 'genre'",
+                (user_id,),
+            ).fetchall()
+            for row in rows:
+                stored = str(row["value"])
+                normalized = normalize_preference_value(stored)
+                if normalized == stored:
+                    continue
+                existing = conn.execute(
+                    "SELECT id, updated_at FROM preferences "
+                    "WHERE user_id = ? AND kind = 'genre' AND value = ?",
+                    (user_id, normalized),
+                ).fetchone()
+                if existing is None:
+                    conn.execute(
+                        "UPDATE preferences SET value = ? WHERE id = ?",
+                        (normalized, row["id"]),
+                    )
+                    continue
+                if str(row["updated_at"]) >= str(existing["updated_at"]):
+                    conn.execute(
+                        "UPDATE preferences SET sentiment = ?, updated_at = ? WHERE id = ?",
+                        (row["sentiment"], row["updated_at"], existing["id"]),
+                    )
+                conn.execute("DELETE FROM preferences WHERE id = ?", (row["id"],))

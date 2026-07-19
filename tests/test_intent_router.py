@@ -94,6 +94,24 @@ def test_volume_set_to(router: IntentRouter) -> None:
     assert intent.volume == 80
 
 
+def test_volume_accepts_voice_synonym_and_percent(router: IntentRouter) -> None:
+    intent = router.route("声音调整为10%")
+    assert intent.type == IntentType.SET_VOLUME
+    assert intent.volume == 10
+
+
+def test_volume_relative_down_is_local_intent(router: IntentRouter) -> None:
+    intent = router.route("声音小一点")
+    assert intent.type == IntentType.SET_VOLUME
+    assert intent.volume_delta == -15
+
+
+def test_volume_relative_up_is_local_intent(router: IntentRouter) -> None:
+    intent = router.route("把音量调大一点")
+    assert intent.type == IntentType.SET_VOLUME
+    assert intent.volume_delta == 15
+
+
 def test_volume_out_of_range_is_friendly(router: IntentRouter) -> None:
     intent = router.route("音量101")
     assert intent.type == IntentType.SET_VOLUME
@@ -113,6 +131,12 @@ def test_show_queue(router: IntentRouter) -> None:
 def test_show_queue_alt(router: IntentRouter) -> None:
     intent = router.route("播放列表")
     assert intent.type == IntentType.SHOW_QUEUE
+
+
+def test_playback_record_query_is_not_a_play_command(router: IntentRouter) -> None:
+    intent = router.route("播放记录查询")
+    assert intent.type == IntentType.SHOW_HISTORY
+    assert intent.query is None
 
 
 def test_like_artist(router: IntentRouter) -> None:
@@ -152,6 +176,86 @@ def test_remember_like(router: IntentRouter) -> None:
     assert intent.preference_sentiment == "like"
 
 
+def test_durable_preference_with_recommendation_stays_chat_but_carries_memory(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我平时喜欢听华语流行音乐，有什么合适的推荐吗？")
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "华语流行音乐"
+    assert intent.preference_sentiment == "like"
+    assert intent.preference_kind == "genre"
+
+
+def test_durable_preference_with_direct_song_recommendation_stays_chat(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我平时喜欢听民谣，推荐一首歌")
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "民谣"
+    assert intent.preference_sentiment == "like"
+    assert intent.preference_kind == "genre"
+
+
+def test_durable_preference_with_request_bridge_stores_only_preference(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我平时喜欢民谣，给我推荐首歌")
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "民谣"
+    assert intent.preference_sentiment == "like"
+    assert intent.preference_kind == "genre"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_value"),
+    [
+        ("我平时喜欢听点摇滚，给我推荐一首", "摇滚"),
+        ("我喜欢听些民谣", "民谣"),
+        ("我通常爱听一点电子", "电子"),
+    ],
+)
+def test_spoken_genre_fillers_are_not_saved_as_preference_content(
+    router: IntentRouter, text: str, expected_value: str
+) -> None:
+    intent = router.route(text)
+    assert intent.preference_value == expected_value
+    assert intent.preference_kind == "genre"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我喜欢听些民谣，给我推荐几首",
+        "我喜欢听些民谣，给我推荐一首",
+    ],
+)
+def test_simple_like_with_same_turn_recommendation_stays_chat(
+    router: IntentRouter, text: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.CHAT
+    assert intent.preference_value == "民谣"
+    assert intent.preference_kind == "genre"
+
+
+def test_spoken_genre_normalization_does_not_change_artist_name(
+    router: IntentRouter,
+) -> None:
+    intent = router.route("我喜欢一点周杰伦")
+    assert intent.type == IntentType.REMEMBER_PREFERENCE
+    assert intent.preference_value == "一点周杰伦"
+
+
+def test_query_preferences_shortcut(router: IntentRouter) -> None:
+    intent = router.route("查询喜好")
+    assert intent.type == IntentType.SHOW_PREFERENCES
+
+
+def test_query_preferences_what_do_i_like(router: IntentRouter) -> None:
+    intent = router.route("我喜欢什么")
+    assert intent.type == IntentType.SHOW_PREFERENCES
+
+
 def test_chat_falls_through(router: IntentRouter) -> None:
     intent = router.route("今天心情不太好")
     assert intent.type == IntentType.CHAT
@@ -164,9 +268,7 @@ def test_chat_falls_through(router: IntentRouter) -> None:
     "text",
     [
         "你还记得我喜欢谁吗",
-        "你记得我喜欢什么吗",
         "我喜欢谁",
-        "我喜欢什么",
         "你知道我喜欢谁吗",
         "还记得我不喜欢什么吗",
         "我之前说过喜欢谁",
@@ -435,6 +537,84 @@ def test_play_with_ordinal(
     assert intent.query is None
 
 
+# ----------------------------------- content resolution belongs to model tools
+
+
+@pytest.mark.parametrize(
+    "text,expected_artist,expected_track",
+    [
+        ("播放周杰伦的晴天", "周杰伦", "晴天"),
+        ("给我放丁世光的小师妹", "丁世光", "小师妹"),
+        ("帮我放陈奕迅的十年", "陈奕迅", "十年"),
+        ("放 周杰伦的晴天", "周杰伦", "晴天"),
+        ("播放王菲的红豆", "王菲", "红豆"),
+        ("播放刀郎的西海情歌", "刀郎", "西海情歌"),
+    ],
+)
+def test_play_keeps_artist_and_track_text_for_model_resolution(
+    router: IntentRouter, text: str, expected_artist: str, expected_track: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, intent
+    assert intent.artist is None
+    assert intent.track_name is None
+    assert intent.query is not None and expected_artist in intent.query
+    assert intent.query is not None and expected_track in intent.query
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "播放晴天",
+        "放首摇滚乐",
+        "来点轻音乐",
+        # Possessor pronouns must not become artists.
+        "播放我的未来不是梦",
+        "播放你的答案",
+        "播放我们的歌",
+        "播放周杰伦",  # only artist, no " 的 Y"
+        # Common false-positive shapes that look like "X 的 Y" but
+        # are really one or two unrelated tokens. None of these may
+        # be split into artist / track_name.
+        "播放夏天的风",
+        "播放爱的代价",
+        "播放适合睡觉的音乐",
+        "播放下雨天的歌",
+        "播放好听的音乐",
+        "播放学习的音乐",
+        "播放开车的歌曲",
+    ],
+)
+def test_play_does_not_split_when_no_clear_artist_track(
+    router: IntentRouter, text: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, intent
+    assert intent.artist is None, (text, intent)
+    assert intent.track_name is None, (text, intent)
+
+
+@pytest.mark.parametrize(
+    "text,expected_query,expected_artist",
+    [
+        ("播放周杰伦的歌", "周杰伦的歌", "周杰伦"),
+        ("放一首周杰伦的歌曲", "周杰伦的歌曲", "周杰伦"),
+        ("放一首周杰伦的歌。😔", "周杰伦的歌", "周杰伦"),
+    ],
+)
+def test_play_keeps_generic_artist_phrase_for_model_resolution(
+    router: IntentRouter, text: str, expected_query: str, expected_artist: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.PLAY, intent
+    if text.endswith("。😔"):
+        assert intent.query == expected_query + "。😔"
+    else:
+        assert intent.query == expected_query
+    assert intent.artist is None
+    assert intent.track_name is None
+
+
 @pytest.mark.parametrize(
     "text,expected_query",
     [
@@ -560,32 +740,31 @@ def test_lai_false_positives_stay_chat(router: IntentRouter, text: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "text",
+    "text,expected_query",
     [
-        # "放" is only a play command when followed by an ordinal, a
-        # quantifier, or a bridge space. Bare "放 + ordinary word"
-        # must NOT trigger PLAY (it would false-positive on 放心, 放假,
-        # 放弃, 放大, 放学, …).
-        "放学了吗",
-        "放心吧",
-        "放假去哪",
-        "放弃这个想法",
-        "放大一点",
+        # A weak "放" is a model-resolved candidate only. It must not
+        # start audio locally, but this envelope lets the model distinguish
+        # song titles such as "屋顶" from ordinary words like "放假".
+        ("放屋顶", "屋顶"),
+        ("放学了吗", "学了吗"),
+        ("放心吧", "心吧"),
+        ("放假去哪", "假去哪"),
+        ("放弃这个想法", "弃这个想法"),
+        ("放大一点", "大一点"),
     ],
 )
-def test_fang_false_positives_stay_chat(router: IntentRouter, text: str) -> None:
+def test_fang_without_separator_is_model_resolved_candidate(
+    router: IntentRouter, text: str, expected_query: str
+) -> None:
     intent = router.route(text)
-    assert intent.type == IntentType.CHAT, (text, intent)
-    assert intent.query is None
+    assert intent.type == IntentType.PLAY, (text, intent)
+    assert intent.query == expected_query
     assert intent.index is None
 
 
 @pytest.mark.parametrize(
     "text,expected_query",
     [
-        # Bridge space is the only allowed connector when there is no
-        # quantifier. "放晴天" alone is deliberately rejected to keep
-        # words like 放心/放假 safe.
         ("放 晴天", "晴天"),
         ("给我放晴天", "晴天"),
         ("帮我放晴天", "晴天"),
@@ -678,3 +857,48 @@ def test_ordinal_alone_still_plays(
     assert intent.type == IntentType.PLAY, (text, intent)
     assert intent.index == expected_index, (text, intent)
     assert intent.query is None
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["播放统计", "听歌统计", "最常听的歌手", "我最常听谁", "我常听什么歌"],
+)
+def test_playback_statistics_queries_route_locally(
+    router: IntentRouter, text: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.SHOW_PLAYBACK_STATS
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["你记得我喜欢什么吗", "我的偏好是什么", "你记得我的偏好吗", "我保存的偏好"],
+)
+def test_explicit_preference_queries_route_locally(router: IntentRouter, text: str) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.SHOW_PREFERENCES
+
+
+@pytest.mark.parametrize(
+    ("text", "sentiment", "value"),
+    [
+        ("我一直喜欢周杰伦", "like", "周杰伦"),
+        ("我平时爱听民谣", "like", "民谣"),
+        ("我通常不听金属", "dislike", "金属"),
+        ("我一直不爱听说唱", "dislike", "说唱"),
+    ],
+)
+def test_durable_preference_statements_are_saved_locally(
+    router: IntentRouter, text: str, sentiment: str, value: str
+) -> None:
+    intent = router.route(text)
+    assert intent.type == IntentType.REMEMBER_PREFERENCE
+    assert intent.preference_sentiment == sentiment
+    assert intent.preference_value == value
+
+
+@pytest.mark.parametrize("text", ["给我放周杰伦", "我想听民谣", "推荐一些摇滚"])
+def test_one_off_music_requests_do_not_become_durable_preferences(
+    router: IntentRouter, text: str
+) -> None:
+    assert router.route(text).type != IntentType.REMEMBER_PREFERENCE

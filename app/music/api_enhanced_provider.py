@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from typing import Any
 
 import httpx
@@ -27,7 +28,16 @@ class ApiEnhancedMusicProvider(MusicProvider):
 
     SEARCH_PATH = "/cloudsearch"
     SONG_URL_PATH = "/song/url/v1"
+    TOPLIST_PATH = "/toplist"
+    TOP_PLAYLIST_PATH = "/top/playlist"
+    PLAYLIST_TRACKS_PATH = "/playlist/track/all"
+    HOT_SONG_LIST_NAME = "热歌榜"
+    _TOPLIST_CACHE_SECONDS = 15 * 60
     DEFAULT_LEVEL = "standard"
+    # api-enhanced caches every successful route by URL and cookies, but does
+    # not include a POST JSON body in that cache key. Playback URL requests
+    # differ precisely in their body ``id``, so they must bypass that cache.
+    _CACHE_BYPASS_HEADERS = {"x-apicache-bypass": "1"}
 
     def __init__(
         self,
@@ -39,6 +49,8 @@ class ApiEnhancedMusicProvider(MusicProvider):
         self._timeout = timeout
         self._client = client
         self._owns_client = client is None
+        self._toplist_ids: dict[str, str] = {}
+        self._toplist_cached_at = 0.0
 
     async def _ensure_client(self) -> httpx.AsyncClient:
         if self._client is None:
@@ -54,10 +66,41 @@ class ApiEnhancedMusicProvider(MusicProvider):
             await self._client.aclose()
             self._client = None
 
-    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("POST", path, payload, headers=headers)
+
+    async def _get(
+        self,
+        path: str,
+        params: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
+        return await self._request("GET", path, params, headers=headers)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict[str, Any],
+        *,
+        headers: dict[str, str] | None = None,
+    ) -> dict[str, Any]:
         client = await self._ensure_client()
         try:
-            response = await client.post(path, json=payload)
+            response = await client.request(
+                method,
+                path,
+                headers=headers,
+                json=payload if method == "POST" else None,
+                params=payload if method == "GET" else None,
+            )
         except httpx.HTTPError as exc:
             raise MusicProviderError(f"music api unreachable: {exc}") from exc
         if response.status_code < 200 or response.status_code >= 300:
@@ -75,6 +118,10 @@ class ApiEnhancedMusicProvider(MusicProvider):
         data = await self._post(
             self.SEARCH_PATH,
             {"keywords": query, "type": 1, "limit": limit, "offset": 0},
+            # api-enhanced caches POST routes without including the request
+            # body in its cache key. A stale cloudsearch response can make a
+            # completely unrelated track look like the current query result.
+            headers=self._CACHE_BYPASS_HEADERS,
         )
         if data.get("code") != 200:
             logger.info("cloudsearch non-200 code=%s", data.get("code"))
@@ -93,9 +140,12 @@ class ApiEnhancedMusicProvider(MusicProvider):
     async def get_playable_url(self, track_id: str) -> str | None:
         if not track_id:
             return None
-        data = await self._post(
+        # api-enhanced accepts this endpoint over both methods, but its xeapi
+        # handler currently returns a business 404 for JSON POST payloads.
+        data = await self._get(
             self.SONG_URL_PATH,
             {"id": str(track_id), "level": self.DEFAULT_LEVEL},
+            headers=self._CACHE_BYPASS_HEADERS,
         )
         if data.get("code") != 200:
             logger.info("song/url/v1 non-200 code=%s", data.get("code"))
@@ -103,13 +153,97 @@ class ApiEnhancedMusicProvider(MusicProvider):
         items = data.get("data") or []
         if not items:
             return None
-        first = items[0] or {}
-        if first.get("code") != 200:
+        # ``song/url/v1`` is requested for one ID. Never silently send mpv
+        # the first URL from a malformed/stale multi-item response: that can
+        # make the UI name one song while the audio is another one.
+        requested_id = str(track_id)
+        item = next(
+            (
+                candidate
+                for candidate in items
+                if isinstance(candidate, dict)
+                and str(candidate.get("id")) == requested_id
+            ),
+            None,
+        )
+        if item is None:
+            logger.warning("song/url/v1 response did not contain requested track id")
             return None
-        url = first.get("url")
+        if item.get("code") != 200:
+            return None
+        url = item.get("url")
         if not url:
             return None
         return str(url)
+
+    async def recommendation_candidates(
+        self, category: str | None, limit: int = 20
+    ) -> list[TrackDTO]:
+        """Load chart or tag-playlist tracks without trusting POST cache data."""
+        requested_limit = max(1, min(limit, 50))
+        if category:
+            playlist_data = await self._post(
+                self.TOP_PLAYLIST_PATH,
+                {"cat": category, "order": "hot", "limit": 5, "offset": 0},
+                headers=self._CACHE_BYPASS_HEADERS,
+            )
+            if playlist_data.get("code") != 200:
+                logger.info("top/playlist non-200 code=%s", playlist_data.get("code"))
+                return []
+            playlists = playlist_data.get("playlists") or []
+            playlist_id = next(
+                (
+                    str(item.get("id"))
+                    for item in playlists
+                    if isinstance(item, dict) and item.get("id") is not None
+                ),
+                None,
+            )
+            if playlist_id is None:
+                return []
+            return await self._playlist_tracks(playlist_id, requested_limit)
+
+        hot_list_id = await self._toplist_id(self.HOT_SONG_LIST_NAME)
+        if hot_list_id is None:
+            return []
+        return await self._playlist_tracks(hot_list_id, requested_limit)
+
+    async def _toplist_id(self, name: str) -> str | None:
+        now = time.monotonic()
+        if now - self._toplist_cached_at >= self._TOPLIST_CACHE_SECONDS:
+            data = await self._post(
+                self.TOPLIST_PATH, {}, headers=self._CACHE_BYPASS_HEADERS
+            )
+            if data.get("code") != 200:
+                logger.info("toplist non-200 code=%s", data.get("code"))
+                return None
+            self._toplist_ids = {
+                str(item.get("name")): str(item.get("id"))
+                for item in (data.get("list") or [])
+                if isinstance(item, dict)
+                and item.get("name")
+                and item.get("id") is not None
+            }
+            self._toplist_cached_at = now
+        return self._toplist_ids.get(name)
+
+    async def _playlist_tracks(self, playlist_id: str, limit: int) -> list[TrackDTO]:
+        data = await self._post(
+            self.PLAYLIST_TRACKS_PATH,
+            {"id": playlist_id, "limit": limit, "offset": 0},
+            headers=self._CACHE_BYPASS_HEADERS,
+        )
+        if data.get("code") != 200:
+            logger.info("playlist/track/all non-200 code=%s", data.get("code"))
+            return []
+        tracks: list[TrackDTO] = []
+        for raw in data.get("songs") or []:
+            track = _coerce_search_result(raw)
+            if track is not None:
+                tracks.append(track)
+            if len(tracks) >= limit:
+                break
+        return tracks
 
 
 def _coerce_search_result(raw: dict[str, Any]) -> TrackDTO | None:

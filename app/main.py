@@ -7,20 +7,11 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from app.builders import (
-    build_llm,
-    build_music_provider,
-    build_player,
-)
 from app.config import Settings, get_settings
-from app.db import Database
-from app.intent_router import IntentRouter
 from app.llm.fake import FakeChatLLM
 from app.music.player import PlayerError
-from app.music.service import MusicService
 from app.orchestrator import Orchestrator
-from app.repositories.conversation_repository import ConversationRepository
-from app.repositories.preference_repository import PreferenceRepository
+from app.runtime import build_application_runtime
 from app.schemas import ChatRequest, ChatResponse, HealthResponse, PlaybackStateDTO
 
 logger = logging.getLogger(__name__)
@@ -28,47 +19,23 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
-    settings = get_settings()
-    db = Database(settings.database_absolute_path())
-    db.initialize()
-
-    llm = build_llm(settings)
-    provider = build_music_provider(settings)
-    player = build_player(settings)
-    service = MusicService(
-        provider=provider,
-        player=player,
-        default_volume=settings.default_volume,
-    )
-    orchestrator = Orchestrator(
-        router=IntentRouter(),
-        music_service=service,
-        conversation_repo=ConversationRepository(db),
-        preference_repo=PreferenceRepository(db),
-        llm=llm,
-        max_context_messages=settings.max_context_messages,
-        max_preferences=20,
-    )
-
-    app.state.settings = settings
-    app.state.db = db
-    app.state.llm = llm
-    app.state.provider = provider
-    app.state.player = player
-    app.state.music_service = service
-    app.state.orchestrator = orchestrator
+    runtime = await build_application_runtime()
+    # Preserve every attribute the public surface used to expose so
+    # the existing route handlers and the existing test suite keep
+    # working. ``app.state.runtime`` is the new authoritative handle.
+    app.state.runtime = runtime
+    app.state.settings = runtime.settings
+    app.state.db = runtime.db
+    app.state.llm = runtime.llm
+    app.state.provider = runtime.provider
+    app.state.player = runtime.player
+    app.state.music_service = runtime.music_service
+    app.state.orchestrator = runtime.orchestrator
 
     try:
         yield
     finally:
-        try:
-            await player.close()
-        except Exception:  # noqa: BLE001
-            logger.warning("player close failed", exc_info=True)
-        try:
-            await provider.aclose()
-        except Exception:  # noqa: BLE001
-            logger.warning("provider close failed", exc_info=True)
+        await runtime.close()
 
 
 def create_app(
